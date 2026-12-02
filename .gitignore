@@ -1,0 +1,20 @@
+# build products
+build/
+qwen-server
+tests/bin/
+tests/tok_build/
+ref/tools/ref_logits
+bench/q8
+bench/mm2
+server.log
+.DS_Store
+
+# model files and reference dumps
+*.gguf
+models/
+ref/data/*.ref
+
+# large local test prompts (source text of other projects)
+ref/data/p_long.*
+ref/data/p_38k.*
+ref/data/p_40k.*
