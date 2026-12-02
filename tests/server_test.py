@@ -21,7 +21,19 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BIN = os.path.join(HERE, "bin", "qwen-server-mock")
-MODEL = os.environ.get("QW_MODEL", os.path.join(os.path.dirname(ROOT), "Qwen3.8-27B-UD-Q8_K_XL.gguf"))
+def _find_model():
+    """Any Qwen3.8-27B GGUF will do: the mock engine only needs its vocabulary and chat template."""
+    for env in ("QW_MODEL", "QWEN_MODEL"):
+        if os.environ.get(env):
+            return os.environ[env]
+    import glob
+    for d in (os.path.join(ROOT, "models"), os.path.dirname(ROOT)):
+        found = sorted(glob.glob(os.path.join(d, "Qwen3.8-27B-*.gguf")))
+        if found:
+            return found[0]
+    return os.path.join(ROOT, "models", "Qwen3.8-27B-UD-Q4_K_M.gguf")
+
+MODEL = _find_model()
 
 THINK_END = "\n</think>\n\n"
 
@@ -861,7 +873,7 @@ def main():
     if not os.path.exists(BIN):
         sys.exit(f"{BIN} not found: run tests/build_server_mock.sh first")
     if not os.path.exists(MODEL):
-        sys.exit(f"model not found: {MODEL} (set QW_MODEL)")
+        sys.exit(f"model not found: {MODEL}\nset QWEN_MODEL to any Qwen3.8-27B GGUF file (only its vocabulary is used)")
 
     long_script = text_msg(" ".join(f"t{i}" for i in range(150)))
     srv = Server("main")
