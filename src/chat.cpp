@@ -271,13 +271,17 @@ struct Out {
     std::vector<PromptPart> parts;
     void add(std::string_view s, bool is_input) {
         if (s.empty()) return;
-        if (!parts.empty() && parts.back().is_input == is_input) parts.back().text.append(s);
-        else parts.push_back({std::string(s), is_input});
+        if (!parts.empty() && !parts.back().image && parts.back().is_input == is_input) parts.back().text.append(s);
+        else parts.push_back({std::string(s), is_input, nullptr});
     }
+    void image(const ojson * item) { parts.push_back({"<|image_pad|>", false, item}); }
     void lit(std::string_view s) { add(s, false); }
     void in(std::string_view s) { add(s, true); }
     void append(Out && o) {
-        for (auto & p : o.parts) add(p.text, p.is_input);
+        for (auto & p : o.parts) {
+            if (p.image) parts.push_back(std::move(p));
+            else add(p.text, p.is_input);
+        }
     }
 };
 
@@ -304,11 +308,19 @@ struct VisionCount {
 struct RenderCtx {
     VisionCount count;
     bool add_vision_id = false;
-    bool has_media = false;
+    bool has_video = false;
+    bool stray_image = false;
 };
 
+// an image placeholder in rendered content: its byte offset and the content part it stands for
+struct MediaRef {
+    size_t off;
+    const ojson * item;
+};
+constexpr std::string_view kImagePlaceholder = "<|vision_start|><|image_pad|><|vision_end|>";
+
 // {%- macro render_content(content, do_vision_count, is_system_content=false) %}
-std::string render_content(Val content, bool do_vision_count, bool is_system_content, RenderCtx & rc) {
+std::string render_content(Val content, bool do_vision_count, bool is_system_content, RenderCtx & rc, std::vector<MediaRef> * media = nullptr) {
     std::string out;
     if (!content || content->is_null()) return out;   // {%- elif content is none or content is undefined %}
     if (content->is_string()) return content->get<std::string>();
@@ -319,14 +331,14 @@ std::string render_content(Val content, bool do_vision_count, bool is_system_con
             if (is_system_content) throw ChatError("System message cannot contain images.");
             if (do_vision_count) rc.count.images++;
             if (rc.add_vision_id) out += "Picture " + std::to_string(rc.count.images) + ": ";
-            out += "<|vision_start|><|image_pad|><|vision_end|>";
-            rc.has_media = true;
+            if (media) media->push_back({out.size(), &item});
+            out += kImagePlaceholder;
         } else if (py_contains(item, "video") || str_eq(type, "video")) {
             if (is_system_content) throw ChatError("System message cannot contain videos.");
             if (do_vision_count) rc.count.videos++;
             if (rc.add_vision_id) out += "Video " + std::to_string(rc.count.videos) + ": ";
             out += "<|vision_start|><|video_pad|><|vision_end|>";
-            rc.has_media = true;
+            rc.has_video = true;
         } else if (py_contains(item, "text")) {
             // {{- item.text }}: str() of the value; Undefined (a string or list item) renders as nothing
             Val text = attr(&item, "text");
@@ -468,19 +480,40 @@ std::vector<PromptPart> render_chat_parts(const ojson & request, RenderInfo * in
         }
     }
 
+    // message content: request text, except for the image placeholders the template wrote (the same characters
+    // typed by the user stay text)
+    auto emit_content = [&out](const std::string & raw, const std::string & content, const std::vector<MediaRef> & media) {
+        if (media.empty()) { out.in(content); return; }
+        const size_t lead = raw.find(content);   // what py_strip removed in front (content starts at a non-space)
+        const std::string_view c = content;
+        size_t cur = 0;
+        for (const MediaRef & m : media) {
+            const size_t at = m.off - lead;
+            out.in(c.substr(cur, at - cur));
+            out.lit("<|vision_start|>");
+            out.image(m.item);
+            out.lit("<|vision_end|>");
+            cur = at + kImagePlaceholder.size();
+        }
+        out.in(c.substr(cur));
+    };
+
     for (size_t i = num_sys; i < n; i++) {
         Val message = msg(i);
-        std::string content = py_strip(render_content(attr(message, "content"), true, false, rc));
+        std::vector<MediaRef> media;
+        const std::string raw_content = render_content(attr(message, "content"), true, false, rc, &media);
+        std::string content = py_strip(raw_content);
         if (role_is(message, "system") || role_is(message, "developer")) {
             throw ChatError("System message must be at the beginning.");
         } else if (role_is(message, "user")) {
             out.lit("<|im_start|>user\n");
-            out.in(content);
+            emit_content(raw_content, content, media);
             out.lit("<|im_end|>\n");
         } else if (role_is(message, "assistant")) {
             std::string reasoning_content;
             Val rcv = attr(message, "reasoning_content");
             if (is_str(rcv)) reasoning_content = py_strip(rcv->get_ref<const std::string &>());
+            if (!media.empty()) rc.stray_image = true;
             out.lit("<|im_start|>assistant\n");
             // {%- if preserve_thinking is undefined or preserve_thinking is true or loop.index0 > ns.last_query_index %}
             if (!preserve_thinking || is_true(preserve_thinking) || i > last_query_index) {
@@ -532,7 +565,7 @@ std::vector<PromptPart> render_chat_parts(const ojson & request, RenderInfo * in
             // consecutive tool results share one user turn
             if (i > 0 && truthy(msg(i - 1)) && !role_is(msg(i - 1), "tool")) out.lit("<|im_start|>user");
             out.lit("\n<tool_response>\n");
-            out.in(content);
+            emit_content(raw_content, content, media);
             out.lit("\n</tool_response>");
             if (i + 1 == n || !role_is(msg(i + 1), "tool")) out.lit("<|im_end|>\n");
         } else {
@@ -553,7 +586,8 @@ std::vector<PromptPart> render_chat_parts(const ojson & request, RenderInfo * in
     }
     if (info) {
         info->thinking_open = thinking_open;
-        info->has_media = rc.has_media;
+        info->has_video = rc.has_video;
+        info->stray_image = rc.stray_image;
     }
     return std::move(out.parts);
 }

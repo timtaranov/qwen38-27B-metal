@@ -4,6 +4,7 @@ qwen-server
 tests/bin/
 tests/tok_build/
 ref/tools/ref_logits
+ref/tools/ref_mtmd
 bench/q8
 bench/mm2
 server.log

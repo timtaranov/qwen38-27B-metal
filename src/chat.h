@@ -32,11 +32,15 @@ struct ChatError : std::runtime_error {
 struct PromptPart {
     std::string text;
     bool is_input = false;
+    // an image placeholder: `text` is the template's "<|image_pad|>" and `image` the content part of the request
+    // it stands for (valid while the request is)
+    const ojson * image = nullptr;
 };
 
 struct RenderInfo {
     bool thinking_open = false;   // the prompt ends with an open "<think>\n": generation starts inside reasoning
-    bool has_media = false;       // an image/video placeholder was rendered (the server has no vision encoder)
+    bool has_video = false;       // a video placeholder was rendered (video input is not supported)
+    bool stray_image = false;     // an image placeholder was rendered where images are not supported (assistant message)
 };
 
 // Renders the request exactly like the GGUF's tokenizer.chat_template under Hugging Face
