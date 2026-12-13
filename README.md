@@ -1,7 +1,7 @@
 # qwen38-27B-metal
 
 A single-model inference server for [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
-on Apple silicon, with an OpenAI-compatible API.
+on Apple silicon, with an OpenAI-compatible API and image input.
 It is written from scratch for this one model and for Metal: it does not link llama.cpp or ggml.
 
 On the machine it was built on (M5 Max, 128 GB) it processes prompts at 440–980 tokens per second
@@ -25,11 +25,16 @@ same files llama.cpp does 390–750 and 14–46.
 git clone https://github.com/timtaranov/qwen38-27B-metal && cd qwen38-27B-metal
 make                                              # builds ./qwen-server
 
-mkdir -p models                                   # put a model file here, for example
-#   Qwen3.8-27B-UD-Q4_K_M.gguf     (https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
+mkdir -p models                                   # put these files here, for example
+#   Qwen3.8-27B-UD-Q4_K_M.gguf     the model   (https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
+#   Qwen3.8-27B-mmproj-BF16.gguf   its image encoder, 0.9 GB (optional)
 
-./qwen-server --verbose --model models/Qwen3.8-27B-UD-Q4_K_M.gguf
+./qwen-server --verbose --model models/Qwen3.8-27B-UD-Q4_K_M.gguf \
+              --mmproj models/Qwen3.8-27B-mmproj-BF16.gguf
 ```
+
+The image encoder is optional: `--mmproj` lets chat requests carry images (see [Images](#images));
+without it the server is text-only.
 
 ```sh
 curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -38,6 +43,25 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 ```
 
 Any OpenAI-compatible client works with base URL `http://127.0.0.1:8080/v1` and any API key.
+
+### Images
+
+Start the server with the model's image encoder (`--mmproj models/Qwen3.8-27B-mmproj-BF16.gguf`;
+the F16 file and the encoders published with the Uncensored and Ternary-Bonsai models load too)
+and send images as base64 `data:` URLs in the usual OpenAI form:
+
+```json
+{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+  {"type": "text", "text": "What is in this picture?"}]}
+```
+
+Anthropic-style parts (`{"type": "image", "source": {"type": "base64", "data": "..."}}`) are
+accepted as well, in user messages and in tool results. Any format macOS can decode works (JPEG,
+PNG, HEIC, WebP, …). An image costs one token per 32 × 32 pixels plus two, so 302 tokens for
+640 × 480; images above `--image-max-tokens` (default 2116, about 1472 × 1472) are scaled down
+first. Encoding takes 40 ms for 300 tokens, 0.4 s for 1,200 and 1.25 s for 2,100; after that the
+image is part of the cached conversation, so follow-up turns do not pay for it again.
 
 Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
 `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Responses carry a
@@ -82,6 +106,9 @@ buffers, not a measured process size). It grows with the conversation: 70 KB per
 |---|---|---|
 | `--model PATH` | see above | Model file |
 | `--mtp-model PATH` | none | Take the draft block from this GGUF, for model files without one |
+| `--mmproj PATH` | none | Image encoder of the model: accept images in chat requests |
+| `--image-max-tokens N` | 2116 | Scale larger images down to N tokens (4–4096); more tokens keep more detail |
+| `--image-min-tokens N` | 8 | Scale smaller images up to N tokens |
 | `--draft N` | 3 | Max tokens drafted per generation pass (0–3). Drafts are verified, so the output is the same for any N; 0 turns drafting off |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
@@ -129,7 +156,9 @@ Generation after that prompt:
 
 ## Limitations
 
-- One model architecture, one request at a time, text only (image and video parts return 400).
+- One model architecture, one request at a time. Text and images only: video parts return 400.
+- Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
+  Large settings of `--image-max-tokens` are slow to encode (5 s for 4,000 tokens).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
 - The engine holds one conversation. The recurrent layers of this model cannot be rewound, so an
   edit deep inside a long conversation re-processes from the nearest earlier snapshot (one about
@@ -149,6 +178,8 @@ Generation after that prompt:
     mock engine, with no GPU work.
   - `tests/tok_compare.sh` compares the tokenizer with llama.cpp's and so also needs a built
     llama.cpp checkout (`LLAMA_DIR`).
+  - `build/vision-test MMPROJ IMAGE` (built by `make`) runs the image encoder alone and can
+    compare its output with a dump made by `ref/tools/ref_mtmd.cpp`, which links llama.cpp.
   - `build/qw-test` (built by `make`) times the engine and compares logits with reference dumps
     made by `ref/tools/ref_logits.cpp`, which links llama.cpp.
 

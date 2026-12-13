@@ -79,6 +79,20 @@ block is the model's own next-token-prediction ("MTP") draft head.
 - **Hadamard-folded weights** are stored as W·D·H (signs and a block Walsh-Hadamard transform).
   The engine applies H·D to each matrix input with a small kernel, so the weights stay 2-bit.
 - Both paths share one KV cache, delta-net state and convolution history.
+- **The image encoder** (`--mmproj`) is a separate 27-block vision transformer (width 1152,
+  16-pixel patches, learned position embeddings resized to the image, 2-D rotary positions,
+  2 × 2 patch merge, two-layer projector) that runs in one GPU command buffer per image on the
+  same matmul primitive, with FP16 weights. Its output rows take the place of token embeddings:
+  the engine addresses them through negative token ids, unique per distinct image, so the prompt
+  cache treats an image like any other run of tokens. The server keeps the most recently used
+  encoded images (keyed by a hash of the file bytes), so a conversation that is resent does not
+  encode its images again.
+- **Positions of image tokens.** The language model's rotary embedding has three interleaved
+  position axes (time, height, width), equal for text. The rows of an image share one time
+  position and take their row and column as height and width; the image then advances the
+  position counter by the larger of its two sides, not by its token count. The engine therefore
+  keeps a rotary position per token next to the token ids, separate from the index into the
+  attention cache.
 
 ## What was tried and dropped
 
@@ -99,15 +113,17 @@ block is the model's own next-token-prediction ("MTP") draft head.
 |---|---|
 | `src/engine.mm`, `src/kernels.metal` | The engine and all Metal kernels |
 | `src/weights.h`, `src/quant_tables.h` | GGUF weight formats: CPU decoders and conversion to the engine's row formats |
+| `src/vision.*`, `src/kernels_vision.metal` | Image decoding (ImageIO), resizing, and the image encoder |
 | `src/gguf.*`, `src/tokenizer.*` | GGUF reader, BPE tokenizer |
 | `src/chat.*`, `src/sampler.*`, `src/server.*`, `src/main.cpp` | Template, sampling, HTTP API |
-| `src/qw_test.cpp` | Developer tool: timing, logit comparison, cache tests (`build/qw-test`) |
+| `src/qw_test.cpp`, `src/vision_test.cpp` | Developer tools: timing, logit and embedding comparison, cache tests (`build/qw-test`, `build/vision-test`) |
 | `tests/` | Tokenizer, chat-template and server tests |
-| `ref/` | `ref_logits.cpp` runs llama.cpp on a token file for reference logits and timings; test prompts |
+| `ref/` | `ref_logits.cpp` runs llama.cpp on a token file for reference logits and timings, `ref_mtmd.cpp` on a prompt with images; test prompts |
 | `bench/` | The GPU micro-benchmarks that drove the kernel design |
 
 `QW_PROF=1` prints a per-stage time breakdown (it forces GPU syncs, so totals are inflated);
-`--verbose` logs batches and, at exit, how many drafts were accepted.
+`--verbose` logs batches and, at exit, how many drafts were accepted. `QW_VPROF=1` gives the
+breakdown for the image encoder.
 
 ## Validation
 
@@ -117,11 +133,20 @@ block is the model's own next-token-prediction ("MTP") draft head.
   prompt (128–160 greedy tokens): logits differ by 0.05–0.5% RMS, about 1% for Q4_K_M, and the
   continuations are identical except for Q4_K_M at 40K, which diverged after 59 tokens. That
   divergence was not investigated further.
+- **Image encoder:** against llama.cpp (`libmtmd`) on the same pixels, output embeddings differ by
+  0.1% RMS for a 12-token image and 2–3% for 160–300 tokens. llama.cpp's own GPU and CPU
+  backends differ by 3% on the 300-token image: a few tokens of this encoder carry very large
+  activations and are sensitive to rounding. The four encoder files give the same result.
+- **Image prompts:** on the Q4_K_M file, a 321-token prompt with one image and a 485-token
+  prompt with two images of different shapes give the same greedy continuation as llama.cpp
+  (48 and 32 tokens). Logits differ by 0.9% and 1.7% RMS when both run on llama.cpp's
+  embeddings, which isolates the position handling, and by 2.8% and 4.4% with this encoder. A
+  deliberately wrong image grid gives 16%.
 - **Prompt cache:** bit-identical logits against fresh evaluation for a repeated prompt, an
   extended prompt, an edited tail and a deep edit (`build/qw-test … --cachetest`), run on the
   Q8_K_XL and Bonsai files.
 - **Tokenizer:** identical ids to `llama-tokenize` on 6.5M tokens. **Chat template:** identical
-  to a jinja2 rendering on 8,295 cases. **Server:** 28 end-to-end tests against a mock engine;
+  to a jinja2 rendering on 8,295 cases. **Server:** 29 end-to-end tests against a mock engine;
   multi-turn chat, streaming, tool calls and raw completions were also run against the real model.
 
 To re-run the engine comparison (llama.cpp loads these GGUFs directly; substitute any of the files):
