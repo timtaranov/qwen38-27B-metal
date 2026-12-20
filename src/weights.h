@@ -24,22 +24,34 @@
 
 namespace qw {
 
-enum Fmt : int { F_H = 0, F_Q8 = 1, F_N4 = 2, F_N4T = 3, F_N5 = 4, F_T2 = 5, F_Q8S = 6, F_COUNT = 7 };
+enum Fmt : int {
+    F_H = 0, F_Q8 = 1, F_N4 = 2, F_N4T = 3, F_N5 = 4, F_T2 = 5, F_Q8S = 6,
+    F_Q8T = 7, F_N4L = 8, F_N4TL = 9, F_N5L = 10, F_Q8ST = 11,
+    F_COUNT = 12
+};
 
 inline size_t fmt_row_bytes(int fmt, size_t K) {
     switch (fmt) {
         case F_H: return K * 2;
-        case F_Q8: return K + K / 16;
-        case F_N5: return K / 2 + K / 4;
+        case F_Q8: case F_Q8T: return K + K / 16;
+        case F_N5: case F_N5L: return K / 2 + K / 4;
         case F_T2: return K / 4 + K / 32;
-        case F_Q8S: return K + K / 8;
+        case F_Q8S: case F_Q8ST: return K + K / 8;
+        case F_N4TL: return K / 2 + K / 16;
         default: return K / 2 + K / 8;
     }
 }
 
 inline const char * fmt_name(int fmt) {
-    static const char * n[] = {"fp16", "8-bit", "4-bit", "4-bit (codebook)", "5-bit", "2-bit", "8-bit (16-weight scales)"};
+    static const char * n[] = {
+        "fp16", "8-bit", "4-bit", "4-bit (codebook)", "5-bit", "2-bit", "8-bit (16-weight scales)",
+        "8-bit (tiled)", "4-bit (tiled)", "4-bit codebook (tiled)", "5-bit (tiled)", "8-bit 16w (tiled)"
+    };
     return n[fmt];
+}
+
+inline bool fmt_is_tiled(int fmt) {
+    return fmt >= F_Q8T;
 }
 
 inline float half_at(const uint8_t * p) {
@@ -288,13 +300,34 @@ inline void pack_nibbles32(const uint8_t * q, int shift, uint8_t * o) {
     for (int l = 0; l < 16; ++l) o[l] = (uint8_t) (((q[l] >> shift) & 0xF) | (((q[l + 16] >> shift) & 0xF) << 4));
 }
 
-// a row of K f32 weights -> F_H or F_Q8
+// a row of K f32 weights -> F_H, F_Q8, or F_N4
 inline void encode_f32(const float * w, size_t K, int fmt, uint8_t * dst) {
     if (fmt == F_H) {
         for (size_t i = 0; i < K; ++i) put_half(dst + i * 2, w[i]);
         return;
     }
     const size_t nb = K / 32;
+    if (fmt == F_N4) {
+        uint8_t * hd = dst;
+        uint8_t * qs = dst + nb * 4;
+        for (size_t u = 0; u < nb; ++u) {
+            const float * v = w + u * 32;
+            float mn = v[0], mx = v[0];
+            for (int k = 1; k < 32; ++k) { mn = std::min(mn, v[k]); mx = std::max(mx, v[k]); }
+            const float sc = (mx - mn) / 15.0f;
+            put_half(hd + u * 4, sc);
+            put_half(hd + u * 4 + 2, mn);
+            const float a = half_at(hd + u * 4), b = half_at(hd + u * 4 + 2);
+            const float inv = a > 0 ? 1.0f / a : 0.0f;
+            uint8_t * q = qs + u * 16;
+            for (int l = 0; l < 16; ++l) {
+                const int q0 = std::max(0, std::min(15, (int) lroundf((v[l] - b) * inv)));
+                const int q1 = std::max(0, std::min(15, (int) lroundf((v[l + 16] - b) * inv)));
+                q[l] = (uint8_t) (q0 | (q1 << 4));
+            }
+        }
+        return;
+    }
     for (size_t u = 0; u < nb; ++u) {
         const float * v = w + u * 32;
         float mx = 0;
@@ -376,6 +409,11 @@ inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, i
         }
         return;
     }
+    if (fmt == F_N4 && type != GG_Q4_K && type != GG_Q4_0) {
+        dequant_range(type, src, e0, e0 + K, tmp);
+        encode_f32(tmp, K, F_N4, dst);
+        return;
+    }
     uint8_t * hd = dst;                                            // (a, b) per unit
     uint8_t * qh = dst + nb * 4;                                   // F_N5 only
     uint8_t * qs = dst + nb * 4 + (fmt == F_N5 ? nb * 4 : 0);
@@ -422,6 +460,59 @@ inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, i
                     memcpy(qh + u * 4, &bits, 4);
                 }
             }
+        }
+    }
+}
+
+// Pack a single untiled row `rowbuf` into row `r` of a tiled segment `dst` (tile height `T`, e.g. 64).
+inline void pack_tiled_row(int fmt, const uint8_t * rowbuf, size_t r, size_t K, size_t T, uint8_t * dst) {
+    const size_t nb = K / 32;
+    const size_t tg = r / T, rl = r % T;
+    if (fmt == F_Q8T) {
+        uint8_t * base = dst + tg * (T * (K + K / 16));
+        for (size_t u = 0; u < nb; ++u) {
+            uint8_t * t = base + u * (T * 34);
+            memcpy(t + rl * 2, rowbuf + u * 2, 2);
+            memcpy(t + T * 2 + rl * 32, rowbuf + nb * 2 + u * 32, 32);
+        }
+    } else if (fmt == F_N4L) {
+        uint8_t * base = dst + tg * (T * (K / 2 + K / 8));
+        for (size_t u = 0; u < nb; ++u) {
+            uint8_t * t = base + u * (T * 20);
+            memcpy(t + rl * 4, rowbuf + u * 4, 4);
+            uint8_t * o = t + T * 4 + rl * 16;
+            const uint8_t * q = rowbuf + nb * 4 + u * 16;
+            for (int l = 0; l < 16; ++l) {
+                const uint8_t lo = q[l] & 0xF, hi = q[l] >> 4;
+                if (l & 1) { o[l / 2] |= (uint8_t) (lo << 4); o[8 + l / 2] |= (uint8_t) (hi << 4); }
+                else { o[l / 2] = lo; o[8 + l / 2] = hi; }
+            }
+        }
+    } else if (fmt == F_N4TL) {
+        // 4-bit codebook (IQ4_NL/IQ4_XS): per 32-weight unit, T half scales + T * 16 nibble bytes (kept in original lo/hi order)
+        uint8_t * base = dst + tg * (T * (K / 2 + K / 16));
+        for (size_t u = 0; u < nb; ++u) {
+            uint8_t * t = base + u * (T * 18);
+            memcpy(t + rl * 2, rowbuf + u * 4, 2);   // scale a only (b is 0)
+            memcpy(t + T * 2 + rl * 16, rowbuf + nb * 4 + u * 16, 16);
+        }
+    } else if (fmt == F_N5L) {
+        // 5-bit (Q5_K): per 32-weight unit, T half2 (a,b) + T uint32 high bits + T * 16 nibble bytes
+        uint8_t * base = dst + tg * (T * (K / 2 + K / 4));
+        for (size_t u = 0; u < nb; ++u) {
+            uint8_t * t = base + u * (T * 24);
+            memcpy(t + rl * 4, rowbuf + u * 4, 4);
+            memcpy(t + T * 4 + rl * 4, rowbuf + nb * 4 + u * 4, 4);
+            memcpy(t + T * 8 + rl * 16, rowbuf + nb * 8 + u * 16, 16);
+        }
+    } else if (fmt == F_Q8ST) {
+        // 8-bit with 16-weight scales (Q6_K/Q3_K/IQ3_S): per 16-weight half-unit, T half scales + T * 16 int8 codes
+        const size_t nb16 = K / 16;
+        uint8_t * base = dst + tg * (T * (K + K / 8));
+        for (size_t u = 0; u < nb16; ++u) {
+            uint8_t * t = base + u * (T * 18);
+            memcpy(t + rl * 2, rowbuf + u * 2, 2);
+            memcpy(t + T * 2 + rl * 16, rowbuf + nb16 * 2 + u * 16, 16);
         }
     }
 }

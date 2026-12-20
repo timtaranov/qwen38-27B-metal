@@ -13,12 +13,13 @@ class GGUF;
 struct EngineOptions {
     int max_ctx = 262144;      // hard limit on context length (tokens)
     int batch = 4096;          // prompt-processing batch size (tokens per GPU pass)
-    int draft = 3;             // generation: tokens drafted by the model's MTP head per pass (0..3)
+    int draft = 6;             // generation: max tokens drafted by the model's MTP head per pass (0..15; 4-gram lookup may extend up to 15)
     std::string mtp_model;     // optional GGUF holding the draft (MTP) block, for models that have none or to replace theirs
     int keep_wired_s = 1800;   // keep GPU memory wired this long after the last request (0 = never unwire)
     int keep_warm_s = 600;     // keep the GPU out of its idle power state this long after the last request
                                // (a ~20 us workload every 100 ms; 0 = off)
     bool verbose = false;
+    bool low_mem = false;      // omit persistent Hadamard-INT8 prefill weights (~24 GB less RAM, FP16 prefill)
 };
 
 struct EngineTimings {

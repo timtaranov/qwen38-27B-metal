@@ -47,8 +47,13 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
-           "  --draft N        tokens drafted per generation pass by the model's own draft head, 0-3\n"
-           "                   (default 3; drafts are verified, so the output is the same for any N)\n"
+           "  --draft N        tokens the model's own draft head may draft per generation pass, 0-15\n"
+           "                   (default 6; a copy of earlier context can extend a pass to 15 tokens for any\n"
+           "                   N > 0; 0 turns drafting off.  Drafts are verified: they change the speed, not\n"
+           "                   the output)\n"
+           "  --low-mem        process prompts at full precision instead of with 8-bit copies of the weights:\n"
+           "                   24 GB less memory, output closer to llama.cpp's, prompts about half as fast\n"
+           "                   (the 8-bit copies are only made on Macs with 80 GB or more)\n"
            "  --mtp-model FILE GGUF holding a draft (MTP) block, for model files that have none\n"
            "  --mmproj PATH    image encoder of the model (e.g. Qwen3.8-27B-mmproj-BF16.gguf): accept images in\n"
            "                   chat requests.  Without it: $QWEN_MMPROJ, else image input is refused\n"
@@ -142,7 +147,9 @@ int main(int argc, char ** argv) {
             }
         } else if (arg == "--draft") {
             int_value(eopt.draft, 0);
-            if (eopt.draft > 3) eopt.draft = 3;
+            if (eopt.draft > 15) eopt.draft = 15;
+        } else if (arg == "--low-mem") {
+            eopt.low_mem = true;
         } else if (arg == "--alias") {
             sopt.alias = value();
         } else if (arg == "--api-key") {

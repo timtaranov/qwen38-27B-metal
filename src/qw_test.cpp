@@ -36,7 +36,7 @@ static void compare(const float * a, const float * b, int n, const char * what) 
 
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s model.gguf tokens.txt [--ref f] [--greedy n] [--batch n] [--repeat n] [--split k]\n", argv[0]); return 1; }
-    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 3, nsample = 0; unsigned seed = 1; std::string mtpPath, mtmdRef, mmproj; std::vector<std::string> images; std::vector<int> imgNx;
+    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, lowmem = false, cachetest = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 6, nsample = 0; unsigned seed = 1; std::string mtpPath, mtmdRef, mmproj; std::vector<std::string> images; std::vector<int> imgNx;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ref") ref = argv[++i];
@@ -45,6 +45,7 @@ int main(int argc, char ** argv) {
         else if (a == "--repeat") repeat = atoi(argv[++i]);
         else if (a == "--split") split = atoi(argv[++i]);
         else if (a == "-v") verbose = true;
+        else if (a == "--low-mem") lowmem = true;
         else if (a == "--cachetest") cachetest = true;
         else if (a == "--after-gen") aftergen = atoi(argv[++i]);
         else if (a == "--sleep-ms") sleepms = atoi(argv[++i]);
@@ -63,7 +64,7 @@ int main(int argc, char ** argv) {
     std::vector<int32_t> toks; { std::ifstream f(argv[2]); long long t; while (f >> t) toks.push_back((int32_t) t); }
     try {
         qw::GGUF gguf(argv[1]);
-        qw::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.draft = draft; opt.mtp_model = mtpPath;
+        qw::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.low_mem = lowmem; opt.draft = draft; opt.mtp_model = mtpPath;
         double t0 = now_s();
         auto eng = qw::Engine::create(gguf, opt);
         printf("load: %.2fs, %zu prompt tokens\n", now_s() - t0, toks.size());
