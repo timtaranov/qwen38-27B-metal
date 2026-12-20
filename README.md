@@ -33,7 +33,6 @@ mkdir -p models                                   # put these files here, for ex
 #   Qwen3.8-27B-mmproj-BF16.gguf   its image encoder, 0.9 GB (optional)
 
 ./qwen-server --verbose --model models/Qwen3.8-27B-UD-Q8_K_XL.gguf \
-              --mtp-model models/Qwen3.8-27B-mtp-Q4_0.gguf \
               --mmproj models/Qwen3.8-27B-mmproj-BF16.gguf
 ```
 
