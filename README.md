@@ -14,9 +14,9 @@ same files llama.cpp does 390–750 and 14–46.
 
 ## Requirements
 
-- An Apple silicon Mac with macOS 26 or later; the kernels need Metal 4.
+- An Apple silicon Mac with macOS 27 (Metal 4.1) for the Neural Accelerator kernels.
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
-- Memory: roughly 10–33 GB free depending on the model file, plus the context cache.
+- Memory: roughly 10–33 GB free depending on the model file (plus ~24 GB for persistent INT8 prefill weights on ≥80 GB machines unless `--low-mem` is set), plus the context cache.
 - A GGUF file of Qwen3.8-27B (GGUF architecture `qwen35`).
 
 ## Quick start
@@ -109,7 +109,8 @@ buffers, not a measured process size). It grows with the conversation: 70 KB per
 | `--mmproj PATH` | none | Image encoder of the model: accept images in chat requests |
 | `--image-max-tokens N` | 2116 | Scale larger images down to N tokens (4–4096); more tokens keep more detail |
 | `--image-min-tokens N` | 8 | Scale smaller images up to N tokens |
-| `--draft N` | 3 | Max tokens drafted per generation pass (0–3). Drafts are verified, so the output is the same for any N; 0 turns drafting off |
+| `--draft N` | 6 | Max tokens drafted per generation pass (0–15; MTP + 4-gram). Drafts are verified, so the output is the same for any N; 0 turns drafting off |
+| `--low-mem` | off | Skip persistent INT8 prefill weights (~24 GB) and fall back to on-the-fly FP16 prefill |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
 | `--host`, `--port` | 127.0.0.1, 8080 | Listen address |
