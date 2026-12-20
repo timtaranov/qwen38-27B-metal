@@ -1,8 +1,8 @@
 // Qwen3.8-27B inference engine for Apple M5 Max (Metal 4.1).
 //
 // Two execution paths share one recurrent state and attention cache:
-//   * prefill - Metal 4.1 128x128 INT8 Neural Accelerator GEMMs (~120 TOPS) over 2-pass Hadamard-rotated
-//               weights (kept resident on >= 80 GB Macs unless --low-mem is set, which falls back to FP16).
+//   * prefill - Metal 4.1 INT8 GEMMs over 2-pass Hadamard-rotated weights (kept resident on >= 80 GB Macs
+//               unless --low-mem is set, which falls back to FP16).  Lossy: see docs/design.md.
 //   * decode  - Tiled hardware matmul2d kernels (F_Q8T, F_N4L, F_N4TL, F_N5L, F_Q8ST, F_H) with 3-way Split-K
 //               on ffn_down, fused residual/norm/unit-sums, 4-bit MTP drafter + GPU argmax, and context 4-gram
 //               chain extension up to BMAX = 16 tokens per pass.  All drafts are verified by the target model.
@@ -572,6 +572,10 @@ void EngineImpl::load_hparams(const GGUF & g) {
 void EngineImpl::build_library() {
     NSString * src = [[NSString alloc] initWithBytes:kernels_metal_src length:kernels_metal_src_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions * o = [MTLCompileOptions new];
+    if (@available(macOS 27.0, *)) {
+    } else {
+        throw std::runtime_error("engine: this build needs macOS 27 or later (its kernels use Metal 4.1)");
+    }
     o.languageVersion = MTLLanguageVersion4_1;
     o.preprocessorMacros = @{
         @"D": @(hp.D), @"FF": @(hp.FF), @"NH": @(hp.NH), @"NKV": @(hp.NKV), @"DH": @(hp.DH), @"GKH": @(hp.GKH),
@@ -613,6 +617,7 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, b
     for (const GGTensor * t : ts) M.rot = M.rot || (mainFile && rotNames.count(t->name));
     const float * sgn = M.rot ? signs(K).data() : nullptr;
     std::vector<Part> parts;
+    const bool tileAll = getenv("QW_TILE_ALL") != nullptr;
     size_t off = 0;
     for (const GGTensor * t : ts) {
         if (t->dims.size() != 2 || t->dims[0] != K || K % 256 || t->dims[1] % 8)
@@ -626,6 +631,12 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, b
         if (tiled && !force4 && rows % m8t == 0) {
             if (fmt == F_Q8) fmt = F_Q8T;
             else if (fmt == F_N4 && K <= FF) fmt = F_N4L;
+            // QW_TILE_ALL=1 also tiles the 5-bit, codebook and 16-weight-scale rows of Q4_K / Q5_K / IQ files.  Their
+            // passes then cost the same for 1 to 16 tokens (Q4_K_M: 52-68 ms, against 37 ms for one token and 145 ms
+            // for 16 untiled), which pays only when about six or more tokens of a pass are accepted.
+            else if (tileAll && fmt == F_N5) fmt = F_N5L;
+            else if (tileAll && fmt == F_Q8S) fmt = F_Q8ST;
+            else if (tileAll && fmt == F_N4T) fmt = F_N4TL;
         }
         if (M.segs.empty() || M.segs.back().fmt != fmt || fmt_is_tiled(fmt)) {
             off = (off + 15) & ~(size_t) 15;
@@ -1631,6 +1642,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     const int total = (int) (tokens.size() - start);
     tm.prompt_cached = (int) start;
     int done = 0;
+    bool afterBatch = false;
     while (done < total) {
         const int left = total - done;
         const bool viaDecode = fastPrefill ? (left <= BMAX) : (left <= 3 * BMAX);
@@ -1639,7 +1651,9 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         const double tb = now_s();
         const int pos = (int) seq.size();
         if (viaDecode) {
-            if (done == 0 && pos > 0 && (ckpts.empty() || ckpts.back().pos != pos)) save_checkpoint(false);
+            // a snapshot where the passes start: the next turn rewrites the last tokens of this prompt, and a batch
+            // that was not the last one has left none near the end
+            if ((done == 0 || afterBatch) && pos > 0 && (ckpts.empty() || ckpts.back().pos != pos)) save_checkpoint(false);
             mtp_catch_up(tokens.data() + start + done, false);
             run_pass(tokens.data() + start + done, n, pos, n);
         } else {
@@ -1647,6 +1661,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
             forward_batch(tokens.data() + start + done, n, pos, last, last && n > TAIL ? n - TAIL : 0);
         }
         seq_push(tokens.data() + start + done, n);
+        afterBatch = !viaDecode;
         if (viaDecode) mtp_catch_up(nullptr, false);
         done += n;
         prof_report(viaDecode ? "decode (prompt tail)" : "prefill batch", n);
@@ -1704,19 +1719,25 @@ void EngineImpl::append(int32_t token) {
         // Zero-MTP-head burst when actively copying long verbatim code spans from context
         bool bursted = false;
         if (lookupOn && opt.draft > 0 && matchPos >= 0 && matchLen >= 16 && lastPassAcc >= 6 && matchPos + 4 < pos) {
-            if (hasMtp) mtp_catch_up(&token, false);   // keep MTP KV cache synchronized cheaply (~0.3 ms)
+            // collect the copy first: with fewer than three tokens of it the draft block drafts as usual
+            int32_t bt[BMAX];
+            float bp[BMAX];
+            int nb = 1;
             float pJoint = 1.0f;
-            for (int k = 0; n < room && matchPos + 1 + k < pos; ++k) {
+            for (int k = 0; nb < room && matchPos + 1 + k < pos; ++k) {
                 const int32_t ct = seq[matchPos + 1 + k];
                 if (ct < 0 || ct >= hp.vocab) break;
                 pJoint *= 0.93f;
-                const float marg = (passCost[n + 1] - passCost[n]) / std::max(10.0f, passCost[1]);
-                if (n >= 4 && pJoint < marg) break;
-                passProb[n] = pJoint;
-                if (n < BMAX) ++statDr[n];
-                toks[n++] = ct;
+                const float marg = (passCost[nb + 1] - passCost[nb]) / std::max(10.0f, passCost[1]);
+                if (nb >= 4 && pJoint < marg) break;
+                bp[nb] = pJoint;
+                bt[nb++] = ct;
             }
-            bursted = n >= 4;
+            bursted = nb >= 4;
+            if (bursted) {
+                if (hasMtp) mtp_catch_up(&token, false);   // keep MTP KV cache synchronized cheaply (~0.3 ms)
+                for (; n < nb; ++n) { passProb[n] = bp[n]; ++statDr[n]; toks[n] = bt[n]; }
+            }
         }
         if (!bursted) {
             int32_t d = mtp_catch_up(&token, nDraft > 0);
@@ -1898,7 +1919,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             }
             return (float) (best * 1e3);
         };
-        const int at[] = {1, 2, 4, 8, BMAX};
+        const int at[] = {1, 2, 4, 8, 9, BMAX};      // 9: where the tiled kernels step from their 8-row to their 16-row form
         float cMv[BMAX + 1] = {}, cMm[BMAX + 1] = {};
         for (size_t k = 0; k < sizeof at / sizeof *at; ++k) {
             const int n = at[k];

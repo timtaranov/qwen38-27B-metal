@@ -4,9 +4,9 @@ A single-model inference server for [Qwen3.8-27B](https://huggingface.co/unsloth
 on Apple silicon, with an OpenAI-compatible API and image input.
 It is written from scratch for this one model and for Metal: it does not link llama.cpp or ggml.
 
-On the machine it was built on (M5 Max, 128 GB) it processes prompts at 440–980 tokens per second
-and generates at 31–72 tokens per second (or up to 2.6x faster than llama.cpp), depending on the model file and context length. On the
-same files llama.cpp does 390–750 and 14–46.
+On the machine it was built on (M5 Max, 128 GB) it processes prompts at 550–1,830 tokens per
+second and generates at 29–70 tokens per second, depending on the model file, the context length
+and the text. On the same files llama.cpp does 360–720 and 12–47.
 
 > **Experimental.** It runs one model architecture only, and has only ever been run on one
 > machine, an M5 Max. Other Apple silicon Macs should work but are untested, and the kernels are
@@ -14,9 +14,12 @@ same files llama.cpp does 390–750 and 14–46.
 
 ## Requirements
 
-- An Apple silicon Mac with macOS 27 (Metal 4.1) for the Neural Accelerator kernels.
+- An Apple silicon Mac with macOS 27 or later: the kernels are built for Metal 4.1, which older
+  systems do not have.
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
-- Memory: roughly 10–33 GB free depending on the model file (plus ~24 GB for persistent INT8 prefill weights on ≥80 GB machines unless `--low-mem` is set), plus the context cache.
+- Memory: 33–54 GB depending on the model file on a Mac with 80 GB or more, 11–32 GB on smaller
+  Macs and with `--low-mem`, plus the context cache
+  ([by file](docs/design.md#model-files-and-memory)).
 - A GGUF file of Qwen3.8-27B (GGUF architecture `qwen35`).
 
 ## Quick start
@@ -26,15 +29,17 @@ git clone https://github.com/timtaranov/qwen38-27B-metal && cd qwen38-27B-metal
 make                                              # builds ./qwen-server
 
 mkdir -p models                                   # put these files here, for example
-#   Qwen3.8-27B-UD-Q4_K_M.gguf     the model   (https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
+#   Qwen3.8-27B-UD-Q8_K_XL.gguf     the model   (https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
 #   Qwen3.8-27B-mmproj-BF16.gguf   its image encoder, 0.9 GB (optional)
 
-./qwen-server --verbose --model models/Qwen3.8-27B-UD-Q4_K_M.gguf \
+./qwen-server --verbose --model models/Qwen3.8-27B-UD-Q8_K_XL.gguf \
+              --mtp-model models/Qwen3.8-27B-mtp-Q4_0.gguf \
               --mmproj models/Qwen3.8-27B-mmproj-BF16.gguf
 ```
 
-The image encoder is optional: `--mmproj` lets chat requests carry images (see [Images](#images));
-without it the server is text-only.
+The image encoder is optional: `--mmproj` lets chat requests carry images, sent as base64
+`data:` URLs in the usual OpenAI form (see [docs/design.md](docs/design.md#images)); without it
+the server is text-only.
 
 ```sh
 curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -43,41 +48,12 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 ```
 
 Any OpenAI-compatible client works with base URL `http://127.0.0.1:8080/v1` and any API key.
-
-### Images
-
-Start the server with the model's image encoder (`--mmproj models/Qwen3.8-27B-mmproj-BF16.gguf`;
-the F16 file and the encoders published with the Uncensored and Ternary-Bonsai models load too)
-and send images as base64 `data:` URLs in the usual OpenAI form:
-
-```json
-{"role": "user", "content": [
-  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
-  {"type": "text", "text": "What is in this picture?"}]}
-```
-
-Anthropic-style parts (`{"type": "image", "source": {"type": "base64", "data": "..."}}`) are
-accepted as well, in user messages and in tool results. Any format macOS can decode works (JPEG,
-PNG, HEIC, WebP, …). An image costs one token per 32 × 32 pixels plus two, so 302 tokens for
-640 × 480; images above `--image-max-tokens` (default 2116, about 1472 × 1472) are scaled down
-first. Encoding takes 40 ms for 300 tokens, 0.4 s for 1,200 and 1.25 s for 2,100; after that the
-image is part of the cached conversation, so follow-up turns do not pay for it again.
-
-Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
-`/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Responses carry a
-llama.cpp-style `timings` object. One request runs at a time; others queue.
-
-The server listens on localhost only by default. `--api-key` adds a bearer-token check, but it
-is a plain HTTP server meant for local use: put it behind a proxy before exposing it to a network.
-
-`./run.sh [options]` rebuilds if sources changed and then starts the server. Without `--model`
-the server looks at `$QWEN_MODEL`, then for `Qwen3.8-27B-UD-Q8_K_XL.gguf` in `./models/` or next
-to this folder. Startup takes 2–5 seconds.
+[docs/design.md](docs/design.md#running-the-server) lists the endpoints and the other ways to
+start the server.
 
 ## Model files
 
-Any quantization of the model should load. The weights are read in the bit width they are stored
-in, so lower-bit files use less memory and generate faster.
+Any quantization of the model should load. These four files were tested:
 
 | File | Size on disk |
 |---|---|
@@ -86,19 +62,14 @@ in, so lower-bit files use less memory and generate faster.
 | `Qwen3.8-27B-UD-Q4_K_M.gguf` | 16.6 GB |
 | `Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf` | 7.9 GB |
 
-These four files were tested. The `UD-*` files come from
+The `UD-*` files come from
 [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF); the other two are a
 fine-tune and a ternary version of the same model.
 
-Memory use is about the file size plus 2–5 GB (an estimate from the loaded weights and working
-buffers, not a measured process size). It grows with the conversation: 70 KB per token of context
-(4.5 GB at 40K tokens) and up to 1.3 GB of prompt-cache snapshots.
-
-- Supported tensor formats: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q5_0, Q4_0, Q2_0, IQ4_XS,
-  IQ4_NL, IQ3_S. A file that uses any other format is refused.
-- Hadamard-folded files (`prism.hadamard` metadata, as in the Ternary-Bonsai files) are supported.
-- Generation is fastest with a file that contains the model's draft block (see Speed). A file
-  without one, such as `Ternary-Bonsai-2.5-27B-Q2_0.gguf`, generates without drafting unless `--mtp-model` names a file that has one.
+Supported tensor formats: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q5_0, Q4_0, Q2_0, IQ4_XS,
+IQ4_NL, IQ3_S. A file that uses any other format is refused.
+[docs/design.md](docs/design.md#model-files-and-memory) has memory use by file and the notes on
+Hadamard-folded files and draft blocks.
 
 ## Options
 
@@ -109,8 +80,8 @@ buffers, not a measured process size). It grows with the conversation: 70 KB per
 | `--mmproj PATH` | none | Image encoder of the model: accept images in chat requests |
 | `--image-max-tokens N` | 2116 | Scale larger images down to N tokens (4–4096); more tokens keep more detail |
 | `--image-min-tokens N` | 8 | Scale smaller images up to N tokens |
-| `--draft N` | 6 | Max tokens drafted per generation pass (0–15; MTP + 4-gram). Drafts are verified, so the output is the same for any N; 0 turns drafting off |
-| `--low-mem` | off | Skip persistent INT8 prefill weights (~24 GB) and fall back to on-the-fly FP16 prefill |
+| `--draft N` | 6 | Tokens the model's draft block may guess per generation pass (0–15; no more than 3 are used with files whose longer passes are costly, such as Q4_K_M). A copy of earlier context can extend a pass to 15 tokens for any N above 0. Guesses are verified, so they change the speed, not the text; 0 turns drafting off |
+| `--low-mem` | off | Process prompts at full precision instead of [in 8 bits](docs/design.md#8-bit-prompt-processing): 24 GB less memory, output closer to llama.cpp's, prompts about half as fast. Macs with less than 80 GB always run this way |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
 | `--host`, `--port` | 127.0.0.1, 8080 | Listen address |
@@ -123,52 +94,51 @@ accepts `low` … `xhigh`.
 
 ## Speed
 
-Measured on an M5 Max against llama.cpp on the same file: a chat prompt of the given length, then
-128–160 tokens of greedy generation. Expect less on smaller chips, and 10–20% variation with how
-warm the machine is.
+Measured on an M5 Max against llama.cpp on the same file: a chat prompt of source code of the
+given length, then 160 tokens of greedy generation. Expect less on smaller chips, and 10–20%
+variation with how warm the machine is. [docs/design.md](docs/design.md) has the method, the
+comparison with earlier versions and what sets these numbers.
 
 Prompt processing, by prompt length in tokens:
 
 | File | 2.3K context | llama.cpp | 40K context | llama.cpp | 100K context | llama.cpp |
 |---|---|---|---|---|---|---|
-| `UD-Q8_K_XL` | **977 tok/s** | 745 tok/s | **604 tok/s** | 522 tok/s | **449 tok/s** | 403 tok/s |
-| `Uncensored-Q8_0` | **980 tok/s** | 746 tok/s | **623 tok/s** | 537 tok/s | **443 tok/s** | 403 tok/s |
-| `UD-Q4_K_M` | **983 tok/s** | 697 tok/s | **637 tok/s** | 533 tok/s | **451 tok/s** | 393 tok/s |
-| `Ternary-Bonsai-Q2_0-mtp` | **979 tok/s** | 703 tok/s | **638 tok/s** | 542 tok/s | **439 tok/s** | 399 tok/s |
+| `UD-Q8_K_XL` | **1,810 tok/s** | 720 tok/s | **1,150 tok/s** | 543 tok/s | **576 tok/s** | 383 tok/s |
+| `Uncensored-Q8_0` | **1,820 tok/s** | 723 tok/s | **1,150 tok/s** | 548 tok/s | **561 tok/s** | 388 tok/s |
+| `UD-Q4_K_M` | **1,830 tok/s** | 669 tok/s | **1,140 tok/s** | 509 tok/s | **549 tok/s** | 361 tok/s |
+| `Ternary-Bonsai-Q2_0-mtp` | **1,820 tok/s** | 697 tok/s | **1,150 tok/s** | 552 tok/s | **551 tok/s** | 376 tok/s |
 
-Generation after that prompt:
+Generation after that prompt (range over two requests):
 
 | File | 2.3K context | llama.cpp | 40K context | llama.cpp | 100K context | llama.cpp |
 |---|---|---|---|---|---|---|
-| `UD-Q8_K_XL` | **41.8 tok/s** | 17.0 tok/s | **35.5 tok/s** | 15.2 tok/s | **30.8 tok/s** | 13.5 tok/s |
-| `Uncensored-Q8_0` | **49.0 tok/s** | 18.7 tok/s | **41.6 tok/s** | 16.7 tok/s | **36.6 tok/s** | 14.5 tok/s |
-| `UD-Q4_K_M` | **51.2 tok/s** | 29.2 tok/s | **42.5 tok/s** | 24.5 tok/s | **39.2 tok/s** | 19.7 tok/s |
-| `Ternary-Bonsai-Q2_0-mtp` | **71.5 tok/s** | 45.8 tok/s | **63.7 tok/s** | 35.2 tok/s | **44.8 tok/s** | 26.1 tok/s |
+| `UD-Q8_K_XL` | **36–47 tok/s** | 17 tok/s | **38–56 tok/s** | 14 tok/s | **29–42 tok/s** | 12 tok/s |
+| `Uncensored-Q8_0` | **41–42 tok/s** | 19 tok/s | **57–60 tok/s** | 15 tok/s | **31–44 tok/s** | 12 tok/s |
+| `UD-Q4_K_M` | **53–57 tok/s** | 30 tok/s | **41–51 tok/s** | 21–22 tok/s | **30–34 tok/s** | 15 tok/s |
+| `Ternary-Bonsai-Q2_0-mtp` | **68 tok/s** | 47 tok/s | **51–70 tok/s** | 29–30 tok/s | **33–48 tok/s** | 19 tok/s |
 
-- **Generation is 1.6–2.6x llama.cpp**, and it varies with the text. Each pass evaluates the new
-  token plus up to three tokens guessed by the model's own draft block, and the gain comes from
-  guesses being accepted, which happens more on predictable text. With `--draft 0` the four
-  files generate at a steady 18, 19, 27 and 52 tok/s at short context.
-- **Prompt processing is 1.1–1.4x llama.cpp** and the same for every file. This model is dense,
-  so the work is a fixed amount of matrix multiplication that both programs run on the same
-  Apple GPU primitive.
-- **Follow-up turns:** adding ~100 tokens to a cached conversation takes about 0.35 s before the
-  first token. Sending the same prompt again takes a millisecond.
+- **Prompt processing is 1.5–2.7x llama.cpp** and the same for every file. On Macs with 80 GB or
+  more it runs in 8 bits, which is not exact; `--low-mem` selects full precision at about half
+  the speed ([details](docs/design.md#8-bit-prompt-processing)).
+- **Generation is 2–4x llama.cpp on the 8-bit files and 1.5–2.5x on the other two.** Each pass
+  evaluates the new token plus guesses for the ones after it, and the gain comes from guesses
+  being accepted, so it varies with the text. With `--draft 0` the four files generate at a
+  steady 17, 18, 27 and 54 tok/s at short context.
+- **Copying is fastest:** text that repeats a stretch of the context comes back at about 200
+  tok/s with the 8-bit files and 100 with the other two.
+- **Follow-up turns:** adding 30–150 tokens to a cached conversation takes 0.11–0.18 s before the
+  first token (0.15–0.39 s with `--low-mem`). Sending the same prompt again takes a millisecond.
 
 ## Limitations
 
-- One model architecture, one request at a time. Text and images only: video parts return 400.
-- Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
-  Large settings of `--image-max-tokens` are slow to encode (5 s for 4,000 tokens).
+- One model architecture, one conversation, one request at a time.
+- Text and images only; images must be sent inline (base64).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
-- The engine holds one conversation. The recurrent layers of this model cannot be rewound, so an
-  edit deep inside a long conversation re-processes from the nearest earlier snapshot (one about
-  every 8K tokens).
-- Output follows llama.cpp closely but not bit for bit: logits differ by 0.05–0.5% RMS, about 1%
-  for the Q4_K_M file. Greedy continuations were identical to llama.cpp's in 11 of 12 runs; the
-  Q4_K_M file at 40K tokens diverged after 59 tokens.
-- Not done: an 8-bit attention cache for long contexts, and a cheaper way to evaluate drafted
-  tokens (each costs 5–8 ms of GPU arithmetic for every file, so low-bit files gain least).
+- An edit inside a long conversation re-processes from the nearest earlier snapshot.
+- Output is close to llama.cpp's but not bit for bit, and prompts are processed in 8 bits by
+  default, which is not exact (`--low-mem` selects full precision).
+
+[docs/design.md](docs/design.md#limitations-in-detail) has the details and the measurements.
 
 ## More
 

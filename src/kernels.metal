@@ -641,7 +641,7 @@ kernel void k_act_q8(constant ActArgs & a, device const half * H, device int8_t 
             const uint off = u * DN_SLICE + b * 128u + uint(lane) * 4u;
             const float4 g  = float4(*(device const half4 *)(h + off));
             const float4 up = float4(*(device const half4 *)(h + FF + off));
-            vals[cnt] = silu4(g) * up;
+            vals[cnt] = clamp(silu4(g) * up, -65000.0f, 65000.0f);     // as k_act, which stores this product as halves
         }
         had2_quant_from_regs(vals, B, sg, lane, smem, smx, outQ + (ulong) n * FF + u * DN_SLICE, outS + (ulong) n * nb + u);
     }
@@ -1332,7 +1332,7 @@ kernel void k_argmax_part(constant ArgmaxArgs & a, device const float * logits,
                           device int * outIdx, device float * outMax, device float * outSum,
                           uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float smx[8];
+    threadgroup float smx[8], sz[8];     // sz apart from smx: every thread still reads smx[0] while the sums are written
     threadgroup int   smi[8];
     const uint per = (a.V + a.nGroups - 1) / a.nGroups;
     const uint v0 = tg.x * per, v1 = min(a.V, v0 + per);
@@ -1359,10 +1359,10 @@ kernel void k_argmax_part(constant ArgmaxArgs & a, device const float * logits,
     float z = 0.0f;
     for (uint i = v0 + tid; i < v1; i += 256) z += exp(logits[i] - gmx);
     z = simd_sum(z);
-    if (lane == 0) smx[sg] = z;
+    if (lane == 0) sz[sg] = z;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0 && lane == 0) {
-        float gz = smx[0] + smx[1] + smx[2] + smx[3] + smx[4] + smx[5] + smx[6] + smx[7];
+        float gz = sz[0] + sz[1] + sz[2] + sz[3] + sz[4] + sz[5] + sz[6] + sz[7];
         outIdx[tg.x] = smi[0];
         outMax[tg.x] = gmx;
         outSum[tg.x] = gz;
