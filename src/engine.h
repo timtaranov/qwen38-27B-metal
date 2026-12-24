@@ -13,13 +13,17 @@ class GGUF;
 struct EngineOptions {
     int max_ctx = 262144;      // hard limit on context length (tokens)
     int batch = 4096;          // prompt-processing batch size (tokens per GPU pass)
-    int draft = 6;             // generation: max tokens drafted by the model's MTP head per pass (0..15; 4-gram lookup may extend up to 15)
+    int draft = 6;             // generation: max tokens drafted by the model's MTP head per pass (0..31; 4-gram lookup may extend up to 31)
     std::string mtp_model;     // optional GGUF holding the draft (MTP) block, for models that have none or to replace theirs
     int keep_wired_s = 1800;   // keep GPU memory wired this long after the last request (0 = never unwire)
     int keep_warm_s = 600;     // keep the GPU out of its idle power state this long after the last request
                                // (a ~20 us workload every 100 ms; 0 = off)
     bool verbose = false;
-    bool low_mem = false;      // omit persistent Hadamard-INT8 prefill weights (~24 GB less RAM, FP16 prefill)
+    bool low_mem = false;      // omit persistent Hadamard-INT8 prefill weights (~24 GB less RAM; uses on-the-fly GPU INT8 prefill)
+    bool precise = false;      // exact FP16 prefill (no 8-bit prompt quantization)
+    bool kv8 = false;          // INT8 KV cache + hybrid INT8 prefill attention: half the memory per token of context
+    bool gen8 = false;         // 8-bit generation copies of 16-bit attention projections (not of the output head)
+    int kv_sessions = 4;       // conversations kept in memory, the current one included (1 = only the current one)
 };
 
 struct EngineTimings {
