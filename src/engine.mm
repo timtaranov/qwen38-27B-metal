@@ -41,16 +41,18 @@ double now_s() {
 
 // ---- argument structs (must match kernels.metal) -------------------------------------------------
 struct XArgs { uint32_t rows, K, dstRow0, dstStep; };
+struct XHadArgs { uint32_t rows, K, KS, nb, dstRow0, pad0, pad1, pad2; };
 struct HadArgs { uint32_t N, lds, pad0, pad1; };
 struct GemmArgs { uint32_t N, M, K, ldb, ldc, pad0, pad1, pad2; };
 struct GemmSArgs { uint32_t N, M, K, ldb, ldc, k0, ks, acc; };
-struct GemmI8Args { uint32_t N, M, K, ldc, k0, ks, nb, acc; };
+struct GemmI8Args { uint32_t N, M, K, ldc, k0, ks, nb, acc, n0, pad0, pad1, pad2; };
 struct QuantHQ8Args { uint32_t N, K, KS, pad; };
 struct NormArgs { uint32_t N; float eps; uint32_t hasAdd, wantF, ldo, emitXS, pad1, pad2; };
 struct GatesArgs { uint32_t N, ldp, col, slot0, mask, pad0, pad1, pad2; };
 struct GPrepArgs { uint32_t N; int32_t pos0; uint32_t ldp, slot0, mask; float eps; uint32_t pad0, pad1; };
 struct HistArgs { uint32_t N, pos0, ldp, n0; };
 struct GdnArgs { uint32_t nSteps, slot0, mask, storeAfter, outFrom, ldo; float scale; uint32_t snapAfter; };
+struct GdnChunkArgs { uint32_t nChunks, ldo; float scale; uint32_t pad0; };
 struct GPostArgs { uint32_t N, ldp, zcol, ldo; float eps; uint32_t grouped, pad1, pad2; };
 struct ActArgs { uint32_t N, pad0, pad1, pad2; };
 struct APrepArgs { uint32_t N, pos0, ldp, u0; float qscale, eps; uint32_t pad0, pad1; };
@@ -65,8 +67,8 @@ struct B {
     B(id<MTLBuffer> b, size_t o = 0) : buf(b), off(o) {}
 };
 
-const int HSLOTS = 32;     // position ring slots (power of two; >= 2 * BMAX)
-const int BMAX = 16;       // max tokens per generation pass (kernels.metal)
+const int HSLOTS = 64;     // position ring slots (power of two; >= 2 * BMAX)
+const int BMAX = 32;       // max tokens per generation pass (kernels.metal)
 const int CHUNK_KEYS = 1024;
 const int DN_SLICE = 4352; // FF / 4 (34 * 128)
 
@@ -127,14 +129,43 @@ static uint32_t ng_hash(int32_t a, int32_t b, int32_t c, int32_t d) {
 }
 
 static const char * mm_kname(int fmt, int Bn) {
-    const bool b16 = Bn > 8;
+    const int b = Bn <= 8 ? 0 : Bn <= 16 ? 1 : Bn <= 24 ? 2 : 3;
+    static const char * k8[4]   = {"d_mm8_8",    "d_mm8_16",    "d_mm8_24",    "d_mm8_32"};
+    static const char * k4[4]   = {"d_mm4_8",    "d_mm4_16",    "d_mm4_24",    "d_mm4_32"};
+    static const char * k4k[4]  = {"d_mm4k_8",   "d_mm4k_16",   "d_mm4k_24",   "d_mm4k_32"};
+    static const char * kn4t[4] = {"d_mm_n4t_8", "d_mm_n4t_16", "d_mm_n4t_24", "d_mm_n4t_32"};
+    static const char * k5k[4]  = {"d_mm_q5k_8", "d_mm_q5k_16", "d_mm_q5k_24", "d_mm_q5k_32"};
+    static const char * k6k[4]  = {"d_mm_q6k_8", "d_mm_q6k_16", "d_mm_q6k_24", "d_mm_q6k_32"};
+    static const char * kn5[4]  = {"d_mm_n5_8",  "d_mm_n5_16",  "d_mm_n5_24",  "d_mm_n5_32"};
+    static const char * k8s[4]  = {"d_mm8s_8",   "d_mm8s_16",   "d_mm8s_24",   "d_mm8s_32"};
+    static const char * kh[4]   = {"d_mmh_8",    "d_mmh_16",    "d_mmh_24",    "d_mmh_32"};
     switch (fmt) {
-        case F_Q8T:  return b16 ? "d_mm8_16"    : "d_mm8_8";
-        case F_N4L:  return b16 ? "d_mm4_16"    : "d_mm4_8";
-        case F_N4TL: return b16 ? "d_mm_n4t_16" : "d_mm_n4t_8";
-        case F_N5L:  return b16 ? "d_mm_n5_16"  : "d_mm_n5_8";
-        case F_Q8ST: return b16 ? "d_mm8s_16"   : "d_mm8s_8";
-        case F_H:    return b16 ? "d_mmh_16"    : "d_mmh_8";
+        case F_Q8T:  return k8[b];
+        case F_N4L:  return k4[b];
+        case F_Q4KT: return k4k[b];
+        case F_N4TL: return kn4t[b];
+        case F_Q5KT: return k5k[b];
+        case F_Q6KT: return k6k[b];
+        case F_N5L:  return kn5[b];
+        case F_Q8ST: return k8s[b];
+        case F_H:    return kh[b];
+        default:     return nullptr;
+    }
+}
+
+static inline size_t mm_nthreads(int fmt, int Bn) {
+    if (fmt == F_N4TL || fmt == F_Q5KT || fmt == F_Q6KT) return 128;
+    return Bn <= 16 ? 64 : 128;
+}
+
+static const char * mv1_kname(int fmt) {
+    switch (fmt) {
+        case F_Q8T:  return "d_mv1_q8t";
+        case F_N4L:  return "d_mv1_n4l";
+        case F_Q4KT: return "d_mv1_q4kt";
+        case F_N4TL: return "d_mv1_n4tl";
+        case F_Q5KT: return "d_mv1_q5kt";
+        case F_Q6KT: return "d_mv1_q6kt";
         default:     return nullptr;
     }
 }
@@ -204,7 +235,8 @@ private:
     void alloc_state();
     id<MTLBuffer> new_buf(size_t bytes, bool touch = false);
     id<MTLComputePipelineState> pipe(const char * name, int fcB = -1, int fcMode = 0, int fcFmt = 0);
-    Mat load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, bool mainFile = true, PMat * outP = nullptr, uint32_t pKs = 0, bool force4 = false);
+    Mat load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, bool mainFile = true, PMat * outP = nullptr, uint32_t pKs = 0, bool force4 = false, bool forceGen8 = false);
+    void xhad_mat(const Mat & M, id<MTLBuffer> dstQ, id<MTLBuffer> dstS, uint32_t pKs, uint32_t rowsPad);
     // Hadamard-folded weights (GGUF "prism.hadamard")
     std::set<std::string> rotNames;
     std::map<uint32_t, std::vector<float>> signVals;
@@ -216,6 +248,7 @@ private:
 
     void begin();
     void flush(bool wait);
+    void par() { nextPar = true; }
     template <typename T>
     void enc_setup(const char * name, const T & args, std::initializer_list<B> bufs, id<MTLComputePipelineState> * out);
     template <typename T>
@@ -229,8 +262,17 @@ private:
     int mvr = 2;
     int m8t = 64;
     int fakePos = 0;
+    int commitEvery = 4;
     bool tiled = true;
     bool fastPrefill = false;
+    bool ontheflyPrefill = false;
+    bool kv8 = false;
+    bool gen8 = false;
+    bool skAttn = true;
+    bool gdnChunk = true;
+    bool useSerial = false;
+    bool noBarrier = true;
+    bool nextPar = false;
     bool draft4 = true;
     bool lookupOn = true;
     int mm8Force = -1;
@@ -252,7 +294,7 @@ private:
     void dequant(const LayerW & L, id<MTLBuffer> dst);
     void forward_batch(const int32_t * toks, int N, int pos0, bool wantLogits, int snapN);
     void gdn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp, B CQ, B GB, uint32_t slot0, uint32_t mask);
-    void attn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp, B QG, id<MTLBuffer> rope, bool kvOnly);
+    void attn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp, B QG, id<MTLBuffer> rope, bool kvOnly, bool prefillQ8 = false);
     void resnorm_dec(int Bn, B cur, bool hasAdd, B add, B w, B outH, uint32_t ldo, B outF, bool emitXS);
     void mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, uint32_t rFrom = 0, uint32_t rCount = 0, bool xsReady = false);
     void dec_attention(const LayerW & L, int Bn, int pos0, B P, uint32_t ldp, B outH, uint32_t ldo);
@@ -262,8 +304,8 @@ private:
     void settle();
     int32_t mtp_catch_up(const int32_t * next, bool full);
 
-    // Context 4-gram index for coding chain extension
-    int32_t ngTab[65536][2];
+    // Context 4-gram index for coding chain extension (4-slot hash table)
+    int32_t ngTab[65536][4];
     int ngIndexed = 0;
     int lastPassAcc = 0, curPassAcc = 0;
     void ng_advance();
@@ -307,6 +349,7 @@ private:
     std::map<std::string, id<MTLComputePipelineState>> pipes;
     id<MTLCommandBuffer> cb;
     id<MTLComputeCommandEncoder> enc;
+    std::vector<id<MTLCommandBuffer>> inflight;
 
     uint32_t D = 0, FF = 0, DQ = 0, DKV = 0, GQK = 0, GV = 0, GC = 0, GIN = 0, GIN_PAD = 0, AIN = 0, LDX = 0;
     int nGdn = 0, nAttn = 0;
@@ -319,7 +362,7 @@ private:
 
     id<MTLBuffer> bS, bSnap, bHist, bCQr, bGBr;
     int gdnPos = 0, mtpPos = 0, kvCap = 0;
-    std::vector<id<MTLBuffer>> kvK, kvV;
+    std::vector<id<MTLBuffer>> kvK, kvV, kvKs, kvVs;
     std::vector<int32_t> seq;
 
     int passPos = 0, passN = 0, curRow = 0;
@@ -344,9 +387,26 @@ private:
     void make_checkpoint(int pos, const float * S, const float * h, const float * lg);
     bool restore_checkpoint(int maxPos, bool needLogits = false);
 
+    struct StashedSession {
+        std::vector<int32_t> seq;
+        std::vector<RPos> spos;
+        std::vector<Checkpoint> ckpts;
+        int gdnPos = 0, mtpPos = 0, passPos = 0, passN = 0, curRow = 0;
+        int32_t passTok[BMAX] = {};
+        std::vector<float> hTail, S, hist, logits;
+        int kvLen = 0;
+        std::vector<std::vector<uint8_t>> kvK, kvV, kvKs, kvVs;
+        size_t bytes = 0;
+    };
+    std::vector<StashedSession> stash;     // least recently used first
+    size_t stash_budget() const;
+    void stash_current(bool keepActive);
+    void restore_stashed(size_t idx);
+    void reset_active();
+
     int NB_ = 0;
-    id<MTLBuffer> bEmbF, bCur, bXh, bP, bCQ, bGB, bO, bOh, bA, bH, bAct, bQG, bRope, bHf, bLogits, bDummy;
-    id<MTLBuffer> bXQ, bXSPf;
+    id<MTLBuffer> bEmbF, bCur, bXh, bP, bCQ, bGB, bO, bOh, bA, bH, bAct, bQG, bQGS, bRope, bHf, bLogits, bDummy;
+    id<MTLBuffer> bXQ, bXSPf, bPXQ, bPXS;
     id<MTLBuffer> bDCur, bDXh, bDAct, bDP, bDO, bDA, bDQG, bDH, bDRope, bDGU, bXS, bPart, bDraft, bMCur, bMEmb, bMHin, bMH;
     id<MTLBuffer> bArgIdx, bArgMax, bArgSum;
     int partChunks = 0;
@@ -421,29 +481,38 @@ void EngineImpl::begin() {
     if (!cb) {
         rset_commit();
         cb = [queue commandBuffer];
-        enc = [cb computeCommandEncoder];
+        enc = useSerial ? [cb computeCommandEncoder]
+                        : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        noBarrier = true;
     }
 }
 
 void EngineImpl::flush(bool wait) {
-    if (!cb) return;
-    [enc endEncoding];
-    [cb commit];
-    if (wait) {
-        [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError) {
-            std::string msg = cb.error ? cb.error.localizedDescription.UTF8String : "unknown";
-            cb = nil; enc = nil;
-            throw std::runtime_error("engine: GPU command buffer failed: " + msg);
-        }
+    if (cb) {
+        [enc endEncoding];
+        [cb commit];
+        inflight.push_back(cb);
+        cb = nil;
+        enc = nil;
     }
-    cb = nil;
-    enc = nil;
+    if (wait && !inflight.empty()) {
+        std::string firstErr;
+        for (id<MTLCommandBuffer> c : inflight) {
+            [c waitUntilCompleted];
+            if (firstErr.empty() && c.status == MTLCommandBufferStatusError)
+                firstErr = c.error ? c.error.localizedDescription.UTF8String : "unknown";
+        }
+        inflight.clear();
+        if (!firstErr.empty()) throw std::runtime_error("engine: GPU command buffer failed: " + firstErr);
+    }
 }
 
 template <typename T>
 void EngineImpl::enc_setup(const char * name, const T & args, std::initializer_list<B> bufs, id<MTLComputePipelineState> * out) {
     begin();
+    if (!useSerial && !noBarrier && !nextPar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    noBarrier = false;
+    nextPar = false;
     id<MTLComputePipelineState> ps = pipe(name, fcB, fcMode, fcFmt);
     fcB = -1; fcMode = 0; fcFmt = 0;
     [enc setComputePipelineState:ps];
@@ -455,7 +524,7 @@ void EngineImpl::enc_setup(const char * name, const T & args, std::initializer_l
 
 template <typename T>
 void EngineImpl::groups(const char * name, const T & args, std::initializer_list<B> bufs, size_t gx, size_t gy, size_t nthreads) {
-    if (gx == 0 || gy == 0) { fcB = -1; return; }
+    if (gx == 0 || gy == 0) { fcB = -1; nextPar = false; return; }
     id<MTLComputePipelineState> ps;
     enc_setup(name, args, bufs, &ps);
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(nthreads, 1, 1)];
@@ -463,7 +532,7 @@ void EngineImpl::groups(const char * name, const T & args, std::initializer_list
 
 template <typename T>
 void EngineImpl::threads(const char * name, const T & args, std::initializer_list<B> bufs, size_t tx, size_t ty) {
-    if (tx == 0 || ty == 0) { fcB = -1; return; }
+    if (tx == 0 || ty == 0) { fcB = -1; nextPar = false; return; }
     id<MTLComputePipelineState> ps;
     enc_setup(name, args, bufs, &ps);
     const size_t w = ps.threadExecutionWidth;
@@ -478,19 +547,22 @@ void EngineImpl::gemm(const char * name, B bB, B bA, B bC, uint32_t N, uint32_t 
 
 void EngineImpl::gemm_i8(const PMat & W, B xQ, B xS, B bC, uint32_t N, uint32_t ldc, bool halfOut) {
     const size_t gx = W.rowsPad / 128;
-    if (N <= 64) {
-        const char * kn = halfOut ? "k_gemm_i8_h64" : "k_gemm_i8_64";
-        for (uint32_t u = 0; u < W.nb; ++u) {
-            GemmI8Args a{N, W.rowsPad, W.K, ldc, u * W.ks, W.ks, W.nb, u > 0 ? 1u : 0u};
-            groups(kn, a, {xQ, xS, B(W.q), B(W.sc), bC}, gx, 1, 128);
-        }
-        return;
-    }
-    const size_t gy = (N + 127) / 128;
-    const char * kn = halfOut ? "k_gemm_i8_h" : "k_gemm_i8";
+    const uint32_t nFull = (N / 128) * 128;
+    const uint32_t rem = N - nFull;
     for (uint32_t u = 0; u < W.nb; ++u) {
-        GemmI8Args a{N, W.rowsPad, W.K, ldc, u * W.ks, W.ks, W.nb, u > 0 ? 1u : 0u};
-        groups(kn, a, {xQ, xS, B(W.q), B(W.sc), bC}, gx, gy, 256);
+        if (nFull > 0) {
+            const char * kn = halfOut ? "k_gemm_i8_h" : "k_gemm_i8";
+            GemmI8Args a{N, W.rowsPad, W.K, ldc, u * W.ks, W.ks, W.nb, u > 0 ? 1u : 0u, 0, 0, 0, 0};
+            groups(kn, a, {xQ, xS, B(W.q), B(W.sc), bC}, gx, nFull / 128, 256);
+        }
+        if (rem > 0) {
+            if (nFull > 0) par();
+            const char * kn = rem <= 32 ? (halfOut ? "k_gemm_i8_h32" : "k_gemm_i8_32")
+                                        : (halfOut ? "k_gemm_i8_h64" : "k_gemm_i8_64");
+            const size_t gy = rem <= 64 ? 1 : 2;
+            GemmI8Args a{N, W.rowsPad, W.K, ldc, u * W.ks, W.ks, W.nb, u > 0 ? 1u : 0u, nFull, 0, 0, 0};
+            groups(kn, a, {xQ, xS, B(W.q), B(W.sc), bC}, gx, gy, 128);
+        }
     }
 }
 
@@ -610,14 +682,25 @@ void EngineImpl::rot(const Mat & M, B x, uint32_t ldx, int n) {
     groups("k_hadamard", a, {x, B(sb)}, M.K / 1024, n, 32);
 }
 
-Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, bool mainFile, PMat * outP, uint32_t pKs, bool force4) {
+void EngineImpl::xhad_mat(const Mat & M, id<MTLBuffer> dstQ, id<MTLBuffer> dstS, uint32_t pKs, uint32_t rowsPad) {
+    const uint32_t nb = M.K / pKs;
+    for (size_t si = 0; si < M.segs.size(); ++si) {
+        const Seg & sg = M.segs[si];
+        if (si > 0) par();
+        const uint32_t gx = (si + 1 == M.segs.size() && rowsPad > M.rows) ? (rowsPad - sg.row0) : sg.rows;
+        XHadArgs a{sg.rows, M.K, pKs, nb, sg.row0, 0, 0, 0};
+        fc(0, 0, sg.fmt);
+        groups("k_xhad", a, {B(M.buf, sg.off), B(dstQ), B(dstS)}, gx, nb, 256);
+    }
+}
+
+Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, bool mainFile, PMat * outP, uint32_t pKs, bool force4, bool forceGen8) {
     Mat M;
     M.K = K;
     struct Part { const GGTensor * t; int fmt; size_t off; uint32_t row0; uint32_t segRow0; bool fold; bool isRotated; };
     for (const GGTensor * t : ts) M.rot = M.rot || (mainFile && rotNames.count(t->name));
     const float * sgn = M.rot ? signs(K).data() : nullptr;
     std::vector<Part> parts;
-    const bool tileAll = getenv("QW_TILE_ALL") != nullptr;
     size_t off = 0;
     for (const GGTensor * t : ts) {
         if (t->dims.size() != 2 || t->dims[0] != K || K % 256 || t->dims[1] % 8)
@@ -625,20 +708,22 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, b
         const uint32_t rows = (uint32_t) t->dims[1];
         const bool isRotated = mainFile && rotNames.count(t->name);
         const bool fold = M.rot && !isRotated;
-        int fmt = (force4 && K <= FF) ? F_N4 : (fold ? (native_fmt(t->type, K, true) == F_H ? F_H : F_Q8) : native_fmt(t->type, K, force8));
-        // Only tile formats with direct hardware matmul2d support (F_Q8 -> F_Q8T, F_N4 -> F_N4L).
-        // Keep MTP/headDraft (force4, always Bn=1) and codebook/5-bit formats untiled so d_mv streams sequentially.
-        if (tiled && !force4 && rows % m8t == 0) {
-            if (fmt == F_Q8) fmt = F_Q8T;
-            else if (fmt == F_N4 && K <= FF) fmt = F_N4L;
-            // QW_TILE_ALL=1 also tiles the 5-bit, codebook and 16-weight-scale rows of Q4_K / Q5_K / IQ files.  Their
-            // passes then cost the same for 1 to 16 tokens (Q4_K_M: 52-68 ms, against 37 ms for one token and 145 ms
-            // for 16 untiled), which pays only when about six or more tokens of a pass are accepted.
-            else if (tileAll && fmt == F_N5) fmt = F_N5L;
-            else if (tileAll && fmt == F_Q8S) fmt = F_Q8ST;
-            else if (tileAll && fmt == F_N4T) fmt = F_N4TL;
+        int fmt = (force4 && K <= FF) ? F_N4
+                : (fold ? (native_fmt(t->type, K, true) == F_H ? F_H : F_Q8)
+                        : native_fmt(t->type, K, force8));
+        if (forceGen8 && fmt == F_H) fmt = F_Q8;
+        if (tiled && rows % m8t == 0) {
+            if (force4) {
+                if (fmt == F_N4 && K <= FF) fmt = F_N4L;
+            } else {
+                if (fmt == F_Q8) fmt = F_Q8T;
+                else if (fmt == F_N4 && K <= FF) fmt = (t->type == GG_Q4_K && !fold && K % 256 == 0) ? F_Q4KT : F_N4L;
+                else if (fmt == F_N4T && K <= FF) fmt = F_N4TL;
+                else if (fmt == F_N5 && K <= FF) fmt = (t->type == GG_Q5_K && !fold && K % 256 == 0) ? F_Q5KT : F_N5L;
+                else if (fmt == F_Q8S && K <= FF) fmt = (t->type == GG_Q6_K && !fold && K % 256 == 0) ? F_Q6KT : F_Q8ST;
+            }
         }
-        if (M.segs.empty() || M.segs.back().fmt != fmt || fmt_is_tiled(fmt)) {
+        if (M.segs.empty() || M.segs.back().fmt != fmt) {
             off = (off + 15) & ~(size_t) 15;
             Seg sg;
             sg.fmt = fmt; sg.row0 = M.rows; sg.off = off;
@@ -654,6 +739,7 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, b
     }
     M.buf = new_buf(off + 65536);
     uint8_t * base = (uint8_t *) M.buf.contents;
+    const bool gpuXhad = outP && pKs > 0 && !M.rot;
     int8_t * pqBase = nullptr;
     float * psBase = nullptr;
     uint32_t pNb = 0;
@@ -664,32 +750,34 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, b
         outP->K = K; outP->ks = pKs; outP->nb = pNb;
         outP->q = new_buf((size_t) outP->rowsPad * K + 4096);
         outP->sc = new_buf((size_t) outP->rowsPad * pNb * 4 + 4096);
-        pqBase = (int8_t *) outP->q.contents;
-        psBase = (float *) outP->sc.contents;
-        if (outP->rowsPad > M.rows) {
-            memset(pqBase + (size_t) M.rows * K, 0, (size_t) (outP->rowsPad - M.rows) * K);
-            memset(psBase + (size_t) M.rows * pNb, 0, (size_t) (outP->rowsPad - M.rows) * pNb * 4);
+        if (!gpuXhad) {
+            pqBase = (int8_t *) outP->q.contents;
+            psBase = (float *) outP->sc.contents;
+            if (outP->rowsPad > M.rows) {
+                memset(pqBase + (size_t) M.rows * K, 0, (size_t) (outP->rowsPad - M.rows) * K);
+                memset(psBase + (size_t) M.rows * pNb, 0, (size_t) (outP->rowsPad - M.rows) * pNb * 4);
+            }
         }
     }
     const size_t T = (size_t) m8t;
     for (const Part & pt : parts) {
         const size_t rows = pt.t->dims[1], per = 16;
         const uint8_t * src = pt.t->data;
-        const uint32_t type = pt.t->type, row0 = pt.row0;
+        const uint32_t type = pt.t->type, row0 = pt.row0, segRelRow0 = pt.row0 - pt.segRow0;
         const int fmt = pt.fmt;
+        const bool directK = fmt == F_Q4KT || fmt == F_Q5KT || fmt == F_Q6KT;
         const int baseFmt = fmt == F_Q8T ? F_Q8 : fmt == F_N4L ? F_N4 : fmt == F_N4TL ? F_N4T : fmt == F_N5L ? F_N5 : fmt == F_Q8ST ? F_Q8S : fmt;
-        const size_t rowB = fmt_row_bytes(baseFmt, K);
+        const size_t rowB = directK ? 0 : fmt_row_bytes(baseFmt, K);
         const bool isTiled = fmt_is_tiled(fmt);
         const bool fold = pt.fold, isRotated = pt.isRotated;
         uint8_t * dst = base + pt.off;
         dispatch_apply((rows + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
-            std::vector<float> tmp(K), ptmp(pqBase ? K : 0), t1(pqBase ? pKs : 0), t2(pqBase ? pKs : 0);
-            std::vector<uint8_t> rowbuf(isTiled ? rowB : 0);
+            std::vector<float> tmp(directK ? 0 : K), ptmp(pqBase ? K : 0), t1(pqBase ? pKs : 0), t2(pqBase ? pKs : 0);
+            std::vector<uint8_t> rowbuf((isTiled && !directK) ? rowB : 0);
             for (size_t r = ci * per; r < std::min(rows, (ci + 1) * per); ++r) {
                 if (pqBase) {
                     dequant_range(type, src, r * K, (r + 1) * K, ptmp.data());
                     if (isRotated && sgn) {
-                        // un-fold W D H -> W so INT8 prefill sees plain un-rotated weights
                         fwht_blocks(ptmp.data(), K, 1024);
                         for (size_t i = 0; i < K; ++i) ptmp[i] *= sgn[i];
                     }
@@ -701,6 +789,9 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, b
                                              t1.data(), t2.data());
                     }
                 }
+                if (fmt == F_Q4KT) { pack_q4kt_row(src, r, r + segRelRow0, K, T, dst); continue; }
+                if (fmt == F_Q5KT) { pack_q5kt_row(src, r, r + segRelRow0, K, T, dst); continue; }
+                if (fmt == F_Q6KT) { pack_q6kt_row(src, r, r + segRelRow0, K, T, dst); continue; }
                 uint8_t * target = isTiled ? rowbuf.data() : (dst + r * rowB);
                 if (!fold) {
                     encode_row(type, src, r, K, baseFmt, target, tmp.data());
@@ -710,10 +801,11 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, b
                     fwht_blocks(tmp.data(), K, 1024);
                     encode_f32(tmp.data(), K, baseFmt, target);
                 }
-                if (isTiled) pack_tiled_row(fmt, rowbuf.data(), r, K, T, dst);
+                if (isTiled) pack_tiled_row(fmt, rowbuf.data(), r + segRelRow0, K, T, dst);
             }
         });
     }
+    if (gpuXhad) xhad_mat(M, outP->q, outP->sc, pKs, outP->rowsPad);
     return M;
 }
 
@@ -783,9 +875,9 @@ void EngineImpl::load_weights(const GGUF & g) {
             copy_f32(s, p + "ssm_norm.weight", sm + L.oSN, hp.DS);
         } else {
             L.ai = nAttn++;
-            L.IN = load_mat({T("attn_q.weight"), T("attn_k.weight"), T("attn_v.weight")}, D, mf, fp ? &L.pIN : nullptr, D, m4);
+            L.IN = load_mat({T("attn_q.weight"), T("attn_k.weight"), T("attn_v.weight")}, D, mf, fp ? &L.pIN : nullptr, D, m4, gen8 && !mtp);
             check(L.IN, AIN, p + "attn_q/attn_k/attn_v");
-            L.OUT = load_mat({T("attn_output.weight")}, DQ, mf, fp ? &L.pOUT : nullptr, DQ, m4);
+            L.OUT = load_mat({T("attn_output.weight")}, DQ, mf, fp ? &L.pOUT : nullptr, DQ, m4, gen8 && !mtp);
             check(L.OUT, D, p + "attn_output.weight");
             L.oQN = so; so += hp.DH; L.oKN = so; so += hp.DH;
             copy_f32(s, p + "attn_q_norm.weight", sm + L.oQN, hp.DH);
@@ -812,7 +904,7 @@ void EngineImpl::load_weights(const GGUF & g) {
     }
     flush(true);
 
-    if (!fastPrefill) {
+    if (!fastPrefill && !ontheflyPrefill) {
         wfIN = 0;
         wfOUT = wfIN + (size_t) GIN * D * 2;
         wfGU = wfOUT + (size_t) D * DQ * 2;
@@ -823,7 +915,9 @@ void EngineImpl::load_weights(const GGUF & g) {
         fprintf(stderr, "engine: weights loaded in %.2fs:", now_s() - t0);
         for (int f = 0; f < F_COUNT; ++f)
             if (fmtBytes[f]) fprintf(stderr, " %s %.2f GB;", fmt_name(f), (double) fmtBytes[f] / 1e9);
-        fprintf(stderr, " prefill: %s; draft block: %s\n", fastPrefill ? "int8-hadamard" : "fp16",
+        fprintf(stderr, " prefill: %s;%s%s draft block: %s\n",
+                fastPrefill ? "int8-hadamard" : ontheflyPrefill ? "int8-hadamard (on-the-fly)" : "fp16",
+                kv8 ? " kv8;" : "", gen8 ? " gen8;" : "",
                 !hasMtp ? "none" : mtpFile ? mtpFile->path().c_str() : "built in");
     }
 }
@@ -838,6 +932,8 @@ void EngineImpl::alloc_state() {
     bGBr = new_buf((size_t) nGdn * HSLOTS * 2 * hp.GVH * 4, true);
     kvK.resize(nAttn);
     kvV.resize(nAttn);
+    kvKs.resize(nAttn);
+    kvVs.resize(nAttn);
 
     bEmbF = new_buf(N * D * 4, true);
     bCur = new_buf(N * D * 4, true);
@@ -848,13 +944,20 @@ void EngineImpl::alloc_state() {
     bO = new_buf(N * GV * 4, true);
     bOh = new_buf(N * DQ * 2, true);
     bA = new_buf(N * D * 4, true);
-    bH = new_buf(N * 2 * FF * (fastPrefill ? 2 : 4), true);
-    if (!fastPrefill) bAct = new_buf(N * FF * 2, true);
-    if (fastPrefill) {
+    const bool i8Prefill = fastPrefill || ontheflyPrefill;
+    bH = new_buf(N * 2 * FF * (i8Prefill ? 2 : 4), true);
+    if (!i8Prefill) bAct = new_buf(N * FF * 2, true);
+    if (i8Prefill) {
         bXQ = new_buf(N * FF, true);
         bXSPf = new_buf(N * 8 * 4, true);
     }
-    bQG = new_buf((N + AQ) * DQ * 2, true);
+    if (ontheflyPrefill) {
+        const size_t maxRows = (2 * FF + 127) & ~(size_t) 127;
+        bPXQ = new_buf(maxRows * D + 65536, true);
+        bPXS = new_buf(maxRows * 8 * 4 + 4096, true);
+    }
+    bQG = new_buf(((size_t) N * hp.NH + 64) * hp.DH * 2, true);
+    if (kv8) bQGS = new_buf(((size_t) N * hp.NH + 64) * 2, true);
     bRope = new_buf(N * 64 * 4, true);
     bHf = new_buf(N * D * 4, true);
     bLogits = new_buf((size_t) BMAX * hp.vocab * 4, true);
@@ -869,7 +972,7 @@ void EngineImpl::alloc_state() {
     bDH = new_buf(BMAX * D * 4, true);
     bDRope = new_buf(BMAX * 64 * 4, true);
     bDGU = new_buf((size_t) BMAX * 2 * FF * 4, true);
-    bXS = new_buf((size_t) (BMAX + 8) * (FF / 32) * 4, true);
+    bXS = new_buf(((size_t) (FF / 32) * BMAX + 16) * 4, true);
     bDraft = new_buf((size_t) hp.vocab * 4, true);
     bMCur = new_buf((BMAX + 1) * D * 4, true);
     bMEmb = new_buf((BMAX + 1) * D * 4, true);
@@ -921,7 +1024,7 @@ void EngineImpl::make_checkpoint(int pos, const float * S, const float * h, cons
     if (lg) c.logits.assign(lg, lg + hp.vocab);
     ckpts.push_back(std::move(c));
     std::sort(ckpts.begin(), ckpts.end(), [](const Checkpoint & a, const Checkpoint & b) { return a.pos < b.pos; });
-    while (ckpts.size() > 8) {
+    while (ckpts.size() > 12) {
         size_t victim = 0;
         int best = INT32_MAX;
         for (size_t i = 0; i + 2 < ckpts.size(); ++i) {
@@ -930,6 +1033,102 @@ void EngineImpl::make_checkpoint(int pos, const float * S, const float * h, cons
         }
         ckpts.erase(ckpts.begin() + victim);
     }
+}
+
+// Memory for conversations set aside: an eighth of the machine's, at most 16 GB, or 4 GB with --low-mem
+size_t EngineImpl::stash_budget() const {
+    const size_t ram = (size_t) [NSProcessInfo processInfo].physicalMemory;
+    return std::min(ram / 8, (size_t) (opt.low_mem ? 4 : 16) << 30);
+}
+
+// Copy the current conversation aside.  Without keepActive its snapshots are moved instead of copied, and the
+// caller replaces the active state.
+void EngineImpl::stash_current(bool keepActive) {
+    if (seq.size() < 256 || opt.kv_sessions <= 1) return;
+    settle();
+    const size_t ckB = ((size_t) nGdn * GV * hp.DS + (size_t) nGdn * (hp.NCONV - 1) * GC + D + hp.vocab) * 4;
+    const size_t fixedB = ((size_t) nGdn * GV * hp.DS + (size_t) nGdn * HSLOTS * GC + hTail.size() + hp.vocab) * 4
+                        + (size_t) nAttn * 2 * seq.size() * (DKV * (kv8 ? 1 : 2) + (kv8 ? hp.NKV * 2 : 0));
+    const size_t budget = stash_budget();
+    if (fixedB > budget) return;
+    StashedSession s;
+    s.ckpts = keepActive ? ckpts : std::move(ckpts);
+    // too large with all its snapshots: thin them out, keeping the two latest
+    while (s.ckpts.size() > 2 && fixedB + s.ckpts.size() * ckB > budget)
+        s.ckpts.erase(s.ckpts.begin() + (ptrdiff_t) ((s.ckpts.size() - 2) / 2));
+    s.bytes = fixedB + s.ckpts.size() * ckB;
+    if (s.bytes > budget) return;
+    size_t total = s.bytes;
+    for (const auto & o : stash) total += o.bytes;
+    while (!stash.empty() && (total > budget || (int) stash.size() >= opt.kv_sessions - 1)) {
+        total -= stash.front().bytes;
+        stash.erase(stash.begin());
+    }
+    s.seq = seq;
+    s.spos = spos;
+    s.gdnPos = gdnPos;
+    s.mtpPos = mtpPos;
+    s.passPos = passPos;
+    s.passN = passN;
+    s.curRow = curRow;
+    memcpy(s.passTok, passTok, sizeof(passTok));
+    s.hTail = hTail;
+    const size_t ns = (size_t) nGdn * GV * hp.DS;
+    s.S.assign((const float *) bS.contents, (const float *) bS.contents + ns);
+    const size_t nh = (size_t) nGdn * HSLOTS * GC;
+    s.hist.assign((const float *) bHist.contents, (const float *) bHist.contents + nh);
+    s.logits.assign(logits(), logits() + hp.vocab);
+    s.kvLen = (int) seq.size();
+    const size_t elemB = kv8 ? 1 : 2;
+    const size_t kvB = (size_t) s.kvLen * DKV * elemB;
+    const size_t scB = (size_t) s.kvLen * hp.NKV * 2;
+    s.kvK.resize(nAttn); s.kvV.resize(nAttn);
+    if (kv8) { s.kvKs.resize(nAttn); s.kvVs.resize(nAttn); }
+    for (int v = 0; v < nAttn; ++v) {
+        s.kvK[v].resize(kvB); memcpy(s.kvK[v].data(), kvK[v].contents, kvB);
+        s.kvV[v].resize(kvB); memcpy(s.kvV[v].data(), kvV[v].contents, kvB);
+        if (kv8) {
+            s.kvKs[v].resize(scB); memcpy(s.kvKs[v].data(), kvKs[v].contents, scB);
+            s.kvVs[v].resize(scB); memcpy(s.kvVs[v].data(), kvVs[v].contents, scB);
+        }
+    }
+    stash.push_back(std::move(s));
+}
+
+void EngineImpl::restore_stashed(size_t idx) {
+    StashedSession s = std::move(stash[idx]);
+    stash.erase(stash.begin() + (ptrdiff_t) idx);
+    stash_current(/*keepActive=*/false);
+    ensure_kv(s.kvLen + 256);
+    seq = std::move(s.seq);
+    spos = std::move(s.spos);
+    ckpts = std::move(s.ckpts);
+    gdnPos = s.gdnPos;
+    mtpPos = s.mtpPos;
+    passPos = s.passPos;
+    passN = s.passN;
+    curRow = s.curRow;
+    memcpy(passTok, s.passTok, sizeof(passTok));
+    hTail = std::move(s.hTail);
+    memcpy(bS.contents, s.S.data(), s.S.size() * 4);
+    memcpy(bHist.contents, s.hist.data(), s.hist.size() * 4);
+    memcpy((float *) bLogits.contents + (size_t) curRow * hp.vocab, s.logits.data(), s.logits.size() * 4);
+    const size_t elemB = kv8 ? 1 : 2;
+    const size_t kvB = (size_t) s.kvLen * DKV * elemB;
+    const size_t scB = (size_t) s.kvLen * hp.NKV * 2;
+    for (int v = 0; v < nAttn; ++v) {
+        memcpy(kvK[v].contents, s.kvK[v].data(), kvB);
+        memcpy(kvV[v].contents, s.kvV[v].data(), kvB);
+        if (kv8) {
+            memcpy(kvKs[v].contents, s.kvKs[v].data(), scB);
+            memcpy(kvVs[v].contents, s.kvVs[v].data(), scB);
+        }
+    }
+    memset(ngTab, -1, sizeof(ngTab));
+    ngIndexed = 0;
+    ng_advance();
+    lastPassAcc = 0;
+    curPassAcc = 0;
 }
 
 bool EngineImpl::restore_checkpoint(int maxPos, bool needLogits) {
@@ -971,7 +1170,7 @@ bool EngineImpl::restore_checkpoint(int maxPos, bool needLogits) {
     return true;
 }
 
-void EngineImpl::reset() {
+void EngineImpl::reset_active() {
     flush(true);
     ckpts.clear();
     seq.clear();
@@ -988,6 +1187,11 @@ void EngineImpl::reset() {
     std::fill(hTail.begin(), hTail.end(), 0.0f);
 }
 
+void EngineImpl::reset() {
+    stash.clear();
+    reset_active();
+}
+
 void EngineImpl::ng_advance() {
     const int n = (int) seq.size();
     if (ngIndexed > n) ngIndexed = n;
@@ -995,7 +1199,11 @@ void EngineImpl::ng_advance() {
         const int32_t a = seq[i - 3], b = seq[i - 2], c = seq[i - 1], d = seq[i];
         if ((a | b | c | d) < 0) continue;
         const uint32_t h = ng_hash(a, b, c, d);
-        if (ngTab[h][0] < 0 || i - ngTab[h][0] >= 4) ngTab[h][1] = ngTab[h][0];
+        if (ngTab[h][0] < 0 || i - ngTab[h][0] >= 4) {
+            ngTab[h][3] = ngTab[h][2];
+            ngTab[h][2] = ngTab[h][1];
+            ngTab[h][1] = ngTab[h][0];
+        }
         ngTab[h][0] = i;
     }
     ngIndexed = n;
@@ -1009,7 +1217,7 @@ int EngineImpl::ng_lookup(const int32_t * tail, int tailLen, int maxPos, int * o
     const uint32_t h = ng_hash(a, b, c, d);
     int bestP = -1, bestL = 0;
     const int lim = std::min(maxPos, (int) seq.size());
-    for (int slot = 0; slot < 2; ++slot) {
+    for (int slot = 0; slot < 4; ++slot) {
         const int p = ngTab[h][slot];
         if (p < 3 || p + 1 >= lim) continue;
         if (seq[p] != d || seq[p - 1] != c || seq[p - 2] != b || seq[p - 3] != a) continue;
@@ -1029,16 +1237,28 @@ void EngineImpl::ensure_kv(int upto) {
     cap = std::min(cap, (opt.max_ctx + 1024 + 256 + 255) & ~255);
     if (cap < upto + 256) throw std::runtime_error("engine: attention cache request beyond the context limit");
     flush(true);
+    const size_t elemB = kv8 ? 1 : 2;
     for (int v = 0; v < nAttn; ++v) {
-        id<MTLBuffer> k = new_buf((size_t) cap * DKV * 2, true), vv = new_buf((size_t) cap * DKV * 2, true);
+        id<MTLBuffer> k = new_buf((size_t) cap * DKV * elemB, true), vv = new_buf((size_t) cap * DKV * elemB, true);
         if (kvCap > 0) {
-            memcpy(k.contents, kvK[v].contents, (size_t) kvCap * DKV * 2);
-            memcpy(vv.contents, kvV[v].contents, (size_t) kvCap * DKV * 2);
+            memcpy(k.contents, kvK[v].contents, (size_t) kvCap * DKV * elemB);
+            memcpy(vv.contents, kvV[v].contents, (size_t) kvCap * DKV * elemB);
         }
         drop_buf(kvK[v]);
         drop_buf(kvV[v]);
         kvK[v] = k;
         kvV[v] = vv;
+        if (kv8) {
+            id<MTLBuffer> ks = new_buf((size_t) cap * hp.NKV * 2, true), vs = new_buf((size_t) cap * hp.NKV * 2, true);
+            if (kvCap > 0) {
+                memcpy(ks.contents, kvKs[v].contents, (size_t) kvCap * hp.NKV * 2);
+                memcpy(vs.contents, kvVs[v].contents, (size_t) kvCap * hp.NKV * 2);
+            }
+            drop_buf(kvKs[v]);
+            drop_buf(kvVs[v]);
+            kvKs[v] = ks;
+            kvVs[v] = vs;
+        }
     }
     kvCap = cap;
     partChunks = std::max(66, cap / CHUNK_KEYS + 2);
@@ -1210,27 +1430,39 @@ void EngineImpl::expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_
 }
 
 void EngineImpl::dequant(const LayerW & L, id<MTLBuffer> dst) {
-    if (!L.IN.direct()) expand(L.IN, dst, wfIN);
+    bool prev = false;
+    if (!L.IN.direct()) { expand(L.IN, dst, wfIN); prev = true; }
+    if (prev) par();
     expand(L.OUT, dst, wfOUT);
+    par();
     expand(L.GU, dst, wfGU);
+    par();
     expand(L.DN, dst, wfDN);
 }
 
 void EngineImpl::gdn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp, B CQ, B GB, uint32_t slot0, uint32_t mask) {
     GatesArgs ga{(uint32_t) N, ldp, GC + GV, slot0, mask, 0, 0, 0};
     threads("k_gdn_gates", ga, {P, B(L.small, L.oDt * 4), B(L.small, L.oA * 4), GB}, hp.GVH, N);
+    par();
     GPrepArgs pa{(uint32_t) N, pos0, ldp, slot0, mask, hp.eps, 0, 0};
     const size_t ho = (size_t) L.gi * HSLOTS * GC * 4;
     groups("k_gdn_prep", pa, {P, B(L.small, L.oConv * 4), B(bHist, ho), CQ}, GC / hp.DS, N, 32);
     const int cnt = std::min(N, HSLOTS);
+    // k_gdn_prep reads the NCONV - 1 ring slots before pos0: overlap the two only while the store cannot reach them
+    if (cnt + hp.NCONV - 1 <= HSLOTS) par();
     HistArgs ha{(uint32_t) N, (uint32_t) pos0, ldp, (uint32_t) (N - cnt)};
     threads("k_hist_store", ha, {P, B(bHist, ho)}, GC / 4, cnt);
 }
 
-void EngineImpl::attn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp, B QG, id<MTLBuffer> rope, bool kvOnly) {
-    APrepArgs a{(uint32_t) N, (uint32_t) pos0, ldp, kvOnly ? (uint32_t) hp.NH : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0, 0};
-    groups("k_attn_prep", a, {P, B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(rope), QG, B(kvK[L.ai]), B(kvV[L.ai])},
-           (kvOnly ? 0 : hp.NH) + 2 * hp.NKV, N, 32);
+void EngineImpl::attn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp, B QG, id<MTLBuffer> rope, bool kvOnly, bool prefillQ8) {
+    APrepArgs a{(uint32_t) N, (uint32_t) pos0, ldp, kvOnly ? (uint32_t) hp.NH : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, (kv8 && prefillQ8) ? 1u : 0u, 0};
+    const size_t gx = (kvOnly ? 0 : hp.NH) + 2 * hp.NKV;
+    if (kv8) {
+        groups("k_attn_prep8", a, {P, B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(rope), QG,
+                                   B(kvK[L.ai]), B(kvV[L.ai]), B(kvKs[L.ai]), B(kvVs[L.ai]), B(bQGS)}, gx, N, 32);
+    } else {
+        groups("k_attn_prep", a, {P, B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(rope), QG, B(kvK[L.ai]), B(kvV[L.ai])}, gx, N, 32);
+    }
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -1244,43 +1476,93 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
     memcpy(bCur.contents, bEmbF.contents, (size_t) N * D * 4);
     fill_rope(bRope, pos0, N, toks);
     prof("embed");
+    const uint32_t gqa = hp.NH / hp.NKV;
+    const uint32_t qt = 64 / gqa, qt8 = 32 / gqa;
 
-    if (fastPrefill) {
+    if (fastPrefill || ontheflyPrefill) {
+        auto prepP = [&](const Mat & M, const PMat & resident, uint32_t pKs, bool canPar) -> PMat {
+            if (!ontheflyPrefill) return resident;
+            PMat tmp;
+            tmp.rows = M.rows;
+            tmp.rowsPad = (M.rows + 127) & ~127u;
+            tmp.K = M.K; tmp.ks = pKs; tmp.nb = M.K / pKs;
+            tmp.q = bPXQ; tmp.sc = bPXS;
+            if (canPar) par();
+            xhad_mat(M, bPXQ, bPXS, pKs, tmp.rowsPad);
+            return tmp;
+        };
         for (int il = 0; il < hp.nLayers; ++il) {
             const LayerW & L = layers[il];
             NormArgs na{(uint32_t) N, hp.eps, il > 0 ? 1u : 0u, 0, D, 0, 0, 0};
             groups("k_resnorm_q8", na, {B(bCur), B(bA), B(L.small, L.oN1 * 4), B(bXQ), B(bXSPf)}, N, 1, 256);
             prof("norm");
+            const PMat pIN = prepP(L.IN, L.pIN, D, !profOn);
+            if (ontheflyPrefill && profOn) prof("xhad");
             if (!L.attn) {
-                gemm_i8(L.pIN, B(bXQ), B(bXSPf), B(bP), N, GIN_PAD);
+                gemm_i8(pIN, B(bXQ), B(bXSPf), B(bP), N, GIN_PAD);
                 prof("gemm in");
                 gdn_front(L, N, pos0, B(bP), GIN_PAD, B(bCQ), B(bGB), 0, 0xffffffffu);
                 prof("gdn prep");
-                GdnArgs ga{(uint32_t) N, 0, 0xffffffffu, (uint32_t) N, 0, GV, 1.0f / sqrtf((float) hp.DS), (uint32_t) snapN};
-                groups("k_gdn", ga, {B(bCQ), B(bGB), B(bS, (size_t) L.gi * GV * hp.DS * 4), B(bO), B(bSnap, (size_t) L.gi * GV * hp.DS * 4)}, hp.DS / gcol, hp.GVH, 32);
+                const size_t sOff = (size_t) L.gi * GV * hp.DS * 4;
+                const int lim = (snapN > 0 && snapN < N) ? (snapN - 1) : N;
+                const int nCh = (gdnChunk && lim >= 64) ? (lim / 32) : 0;
+                const int doneSt = nCh * 32;
+                if (nCh > 0) {
+                    const size_t chB = ((size_t) nCh * hp.GVH * 32 * hp.DS * 2 + 255) & ~(size_t) 255;
+                    const size_t oW = 0, oUt = chB, oKd = 2 * chB, oQd = 3 * chB, oM = 4 * chB;
+                    const size_t oG = (oM + (size_t) nCh * hp.GVH * 32 * 32 * 2 + 255) & ~(size_t) 255;
+                    GdnChunkArgs ca{(uint32_t) nCh, GV, 1.0f / sqrtf((float) hp.DS), 0};
+                    groups("k_gdn_wy", ca, {B(bCQ), B(bGB), B(bH, oW), B(bH, oUt), B(bH, oKd), B(bH, oQd), B(bH, oM), B(bH, oG)}, nCh, hp.GVH, 128);
+                    groups("k_gdn_scan", ca, {B(bH, oW), B(bH, oUt), B(bH, oKd), B(bH, oQd), B(bH, oM), B(bH, oG), B(bS, sOff), B(bO)}, 2, hp.GVH, 128);
+                }
+                if (doneSt < N) {
+                    const uint32_t rem = (uint32_t) (N - doneSt);
+                    const uint32_t sn = (snapN > doneSt) ? (uint32_t) (snapN - doneSt) : 0u;
+                    GdnArgs ga{rem, (uint32_t) doneSt, 0xffffffffu, rem, 0, GV, 1.0f / sqrtf((float) hp.DS), sn};
+                    groups("k_gdn", ga, {B(bCQ), B(bGB), B(bS, sOff), B(bO, (size_t) doneSt * GV * 4), B(bSnap, sOff)}, hp.DS / gcol, hp.GVH, 32);
+                }
                 prof("gdn");
-                GPostArgs pa{(uint32_t) N, GIN_PAD, GC, DQ, hp.eps, L.OUT.rot && gdnGrouped ? 1u : 0u, 0, 0};
-                groups("k_gdn_post", pa, {B(bO), B(bP), B(L.small, L.oSN * 4), B(bOh)}, hp.GVH, N, 32);
-                prof("gdn prep");
+                if (!(L.OUT.rot && gdnGrouped)) {
+                    GPostArgs pa{(uint32_t) N, GIN_PAD, GC, DQ, hp.eps, 0, 0, 0};
+                    groups("k_gdn_post_q8", pa, {B(bO), B(bP), B(L.small, L.oSN * 4), B(bXQ), B(bXSPf)}, N, 1, 256);
+                    prof("gdn prep");
+                } else {
+                    GPostArgs pa{(uint32_t) N, GIN_PAD, GC, DQ, hp.eps, 1u, 0, 0};
+                    groups("k_gdn_post", pa, {B(bO), B(bP), B(L.small, L.oSN * 4), B(bOh)}, hp.GVH, N, 32);
+                    prof("gdn prep");
+                    groups("k_quant_h_q8", QuantHQ8Args{(uint32_t) N, DQ, DQ, 0}, {B(bOh), B(bXQ), B(bXSPf)}, N, 1, 256);
+                }
             } else {
-                gemm_i8(L.pIN, B(bXQ), B(bXSPf), B(bP), N, AIN);
+                gemm_i8(pIN, B(bXQ), B(bXSPf), B(bP), N, AIN);
                 prof("gemm in");
-                attn_front(L, N, pos0, B(bP), AIN, B(bQG), bRope, false);
+                attn_front(L, N, pos0, B(bP), AIN, B(bQG), bRope, false, /*prefillQ8=*/true);
                 AttnArgs aa{(uint32_t) N, (uint32_t) pos0, AIN, 0};
-                groups("k_attn_mpp", aa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bOh)}, (N + AQ - 1) / AQ, hp.NH, 32 * ANSG);
+                if (kv8) {
+                    groups("k_attn_mpp8", aa, {B(bQG), B(bQGS), B(kvK[L.ai]), B(kvV[L.ai]), B(kvKs[L.ai]), B(kvVs[L.ai]), B(bP), B(bOh)},
+                           (N + qt8 - 1) / qt8, hp.NKV, 256);
+                } else {
+                    groups("k_attn_mpp", aa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bOh)},
+                           (N + qt - 1) / qt, hp.NKV, 256);
+                }
                 prof("attention");
+                groups("k_quant_h_q8", QuantHQ8Args{(uint32_t) N, DQ, DQ, 0}, {B(bOh), B(bXQ), B(bXSPf)}, N, 1, 256);
             }
-            groups("k_quant_h_q8", QuantHQ8Args{(uint32_t) N, DQ, DQ, 0}, {B(bOh), B(bXQ), B(bXSPf)}, N, 1, 256);
-            gemm_i8(L.pOUT, B(bXQ), B(bXSPf), B(bA), N, D);
+            const PMat pOUT = prepP(L.OUT, L.pOUT, L.attn ? DQ : GV, !profOn);
+            if (ontheflyPrefill && profOn) prof("xhad");
+            gemm_i8(pOUT, B(bXQ), B(bXSPf), B(bA), N, D);
             prof("gemm out");
             NormArgs nb{(uint32_t) N, hp.eps, 1, 0, D, 0, 0, 0};
             groups("k_resnorm_q8", nb, {B(bCur), B(bA), B(L.small, L.oN2 * 4), B(bXQ), B(bXSPf)}, N, 1, 256);
             prof("norm");
-            gemm_i8(L.pGU, B(bXQ), B(bXSPf), B(bH), N, 2 * FF, /*halfOut=*/true);
+            const PMat pGU = prepP(L.GU, L.pGU, D, !profOn);
+            if (ontheflyPrefill && profOn) prof("xhad");
+            gemm_i8(pGU, B(bXQ), B(bXSPf), B(bH), N, 2 * FF, /*halfOut=*/true);
             prof("gemm gate/up");
-            groups("k_act_q8", ActArgs{(uint32_t) N, 0, 0, 0}, {B(bH), B(bXQ), B(bXSPf)}, N, 1, 256);
+            groups("k_act_q8", ActArgs{(uint32_t) N, 0, 0, 0}, {B(bH), B(bXQ), B(bXSPf)}, N, FF / DN_SLICE, 256);
             prof("act");
-            gemm_i8(L.pDN, B(bXQ), B(bXSPf), B(bA), N, D);
+            const PMat pDN = prepP(L.DN, L.pDN, DN_SLICE, !profOn);
+            if (ontheflyPrefill && profOn) prof("xhad");
+            gemm_i8(pDN, B(bXQ), B(bXSPf), B(bA), N, D);
             prof("gemm down");
             if (il == 1 || (il & 7) == 7) flush(false);
         }
@@ -1300,8 +1582,24 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
                 prof("gemm in");
                 gdn_front(L, N, pos0, B(bP), GIN, B(bCQ), B(bGB), 0, 0xffffffffu);
                 prof("gdn prep");
-                GdnArgs ga{(uint32_t) N, 0, 0xffffffffu, (uint32_t) N, 0, GV, 1.0f / sqrtf((float) hp.DS), (uint32_t) snapN};
-                groups("k_gdn", ga, {B(bCQ), B(bGB), B(bS, (size_t) L.gi * GV * hp.DS * 4), B(bO), B(bSnap, (size_t) L.gi * GV * hp.DS * 4)}, hp.DS / gcol, hp.GVH, 32);
+                const size_t sOff = (size_t) L.gi * GV * hp.DS * 4;
+                const int lim = (snapN > 0 && snapN < N) ? (snapN - 1) : N;
+                const int nCh = (gdnChunk && lim >= 64) ? (lim / 32) : 0;
+                const int doneSt = nCh * 32;
+                if (nCh > 0) {
+                    const size_t chB = ((size_t) nCh * hp.GVH * 32 * hp.DS * 2 + 255) & ~(size_t) 255;
+                    const size_t oW = 0, oUt = chB, oKd = 2 * chB, oQd = 3 * chB, oM = 4 * chB;
+                    const size_t oG = (oM + (size_t) nCh * hp.GVH * 32 * 32 * 2 + 255) & ~(size_t) 255;
+                    GdnChunkArgs ca{(uint32_t) nCh, GV, 1.0f / sqrtf((float) hp.DS), 0};
+                    groups("k_gdn_wy", ca, {B(bCQ), B(bGB), B(bH, oW), B(bH, oUt), B(bH, oKd), B(bH, oQd), B(bH, oM), B(bH, oG)}, nCh, hp.GVH, 128);
+                    groups("k_gdn_scan", ca, {B(bH, oW), B(bH, oUt), B(bH, oKd), B(bH, oQd), B(bH, oM), B(bH, oG), B(bS, sOff), B(bO)}, 2, hp.GVH, 128);
+                }
+                if (doneSt < N) {
+                    const uint32_t rem = (uint32_t) (N - doneSt);
+                    const uint32_t sn = (snapN > doneSt) ? (uint32_t) (snapN - doneSt) : 0u;
+                    GdnArgs ga{rem, (uint32_t) doneSt, 0xffffffffu, rem, 0, GV, 1.0f / sqrtf((float) hp.DS), sn};
+                    groups("k_gdn", ga, {B(bCQ), B(bGB), B(bS, sOff), B(bO, (size_t) doneSt * GV * 4), B(bSnap, sOff)}, hp.DS / gcol, hp.GVH, 32);
+                }
                 prof("gdn");
                 GPostArgs pa{(uint32_t) N, GIN, GC, DQ, hp.eps, L.OUT.rot && gdnGrouped ? 1u : 0u, 0, 0};
                 groups("k_gdn_post", pa, {B(bO), B(bP), B(L.small, L.oSN * 4), B(bOh)}, hp.GVH, N, 32);
@@ -1309,9 +1607,15 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
             } else {
                 gemm("k_gemm_hh_f", B(bXh), win, B(bP), N, AIN, D, D, AIN);
                 prof("gemm in");
-                attn_front(L, N, pos0, B(bP), AIN, B(bQG), bRope, false);
+                attn_front(L, N, pos0, B(bP), AIN, B(bQG), bRope, false, /*prefillQ8=*/true);
                 AttnArgs aa{(uint32_t) N, (uint32_t) pos0, AIN, 0};
-                groups("k_attn_mpp", aa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bOh)}, (N + AQ - 1) / AQ, hp.NH, 32 * ANSG);
+                if (kv8) {
+                    groups("k_attn_mpp8", aa, {B(bQG), B(bQGS), B(kvK[L.ai]), B(kvV[L.ai]), B(kvKs[L.ai]), B(kvVs[L.ai]), B(bP), B(bOh)},
+                           (N + qt8 - 1) / qt8, hp.NKV, 256);
+                } else {
+                    groups("k_attn_mpp", aa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bOh)},
+                           (N + qt - 1) / qt, hp.NKV, 256);
+                }
                 prof("attention");
             }
             rot(L.OUT, B(bOh), DQ, N);
@@ -1356,6 +1660,7 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
         if (N > 1) memcpy(hin + D, bHf.contents, (size_t) (N - 1) * D * 4);
         NormArgs ne{(uint32_t) N, hp.eps, 0, 0, 2 * D, 0, 0, 0};
         groups("d_resnorm", ne, {B(bEmbF), B(bDummy), B(M.small, M.oEN * 4), B(bXh), B(bDummy), B(bXS)}, N, 1, 256);
+        par();
         groups("d_resnorm", ne, {B(bH), B(bDummy), B(M.small, M.oHN * 4), B(bXh, D * 2), B(bDummy), B(bXS)}, N, 1, 256);
         gemm("k_gemm_hh_f", B(bXh), B(M.ehH), B(bCur), N, D, 2 * D, 2 * D, D);
         NormArgs nn{(uint32_t) N, hp.eps, 0, 0, D, 0, 0, 0};
@@ -1389,44 +1694,80 @@ void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uin
     if (rCount == 0) rCount = W.rows - rFrom;
     MvArgs a{W.K, ldx, ldy, (uint32_t) Bn};
     bool didXS = xsReady;
+    bool prevCanPar = false;
     for (const Seg & sg : W.segs) {
         const uint32_t lo = std::max(sg.row0, rFrom), hi = std::min(sg.row0 + sg.rows, rFrom + rCount);
         if (lo >= hi) continue;
         const uint32_t nr = hi - lo;
         const bool isTile = fmt_is_tiled(sg.fmt);
-        const bool canMm = useMm8 && mode == 0 && (isTile || (sg.fmt == F_H && Bn >= 3)) && (nr % m8t == 0) && ((lo - sg.row0) % m8t == 0);
-        if (canMm) {
-            const char * kn = mm_kname(sg.fmt, Bn);
-            const bool needXS = sg.fmt == F_N4L || sg.fmt == F_N5L;
-            if (needXS && !didXS) {
-                fc(Bn);
-                threads("d_xsum", a, {x, B(bXS)}, W.K / 32, Bn);
-                didXS = true;
-            }
-            const size_t segByteOff = isTile
-                ? (size_t) ((lo - sg.row0) / m8t) * (size_t) m8t * fmt_row_bytes(sg.fmt, W.K)
-                : (size_t) (lo - sg.row0) * fmt_row_bytes(sg.fmt, W.K);
-            const B w(W.buf, sg.off + segByteOff);
-            const bool split3 = W.K == FF && W.rows == D && W.segs.size() == 1 && rFrom == 0 && rCount == D && y.off == 0 && Bn <= BMAX;
-            if (split3) {
-                MvArgs sa{W.K, ldx, ldy, (uint32_t) Bn | (3u << 16)};
-                if (needXS) groups(kn, sa, {w, x, B(bDGU), B(bXS)}, nr / m8t, 3, 64);
-                else groups(kn, sa, {w, x, B(bDGU)}, nr / m8t, 3, 64);
-                const uint32_t n4f = (uint32_t) ((size_t) Bn * ldy / 4);
-                threads("d_reduce3", ActArgs{n4f, n4f, 0, 0}, {B(bDGU), y}, n4f, 1);
-            } else {
-                const B out(y.buf, y.off + (size_t) (lo - rFrom) * 4);
-                if (needXS) groups(kn, a, {w, x, out, B(bXS)}, nr / m8t, 1, 64);
-                else groups(kn, a, {w, x, out}, nr / m8t, 1, 64);
-            }
-            continue;
-        }
         const size_t segByteOff = isTile
             ? (size_t) ((lo - sg.row0) / m8t) * (size_t) m8t * fmt_row_bytes(sg.fmt, W.K)
             : (size_t) (lo - sg.row0) * fmt_row_bytes(sg.fmt, W.K);
         const B w(W.buf, sg.off + segByteOff);
-        fc(Bn, mode, sg.fmt);
-        groups("d_mv", a, {w, x, B(y.buf, y.off + (size_t) (lo - rFrom) * 4)}, nr / mvr, 1, 32);
+        const bool canSplit = W.segs.size() == 1 && rFrom == 0 && rCount == W.rows && y.off == 0 && Bn <= BMAX;
+        const bool split3 = canSplit && W.K == FF && W.rows == D;
+        const bool split2 = canSplit && !split3 && skAttn && W.rows == D && (W.K == DQ || W.K == 2 * D);
+
+        // Dedicated coalesced 4-SG SIMD mat-vec for Bn == 1 when !useMm8 (e.g. MTP drafter and --draft 0)
+        if (Bn == 1 && mode == 0 && !useMm8 && (nr % 32 == 0) && ((lo - sg.row0) % m8t == 0)) {
+            if (const char * k1 = mv1_kname(sg.fmt)) {
+                if (split3 || split2) {
+                    const uint32_t sk = split3 ? 3u : 2u;
+                    MvArgs sa{W.K, ldx, ldy, 1u | (sk << 16)};
+                    groups(k1, sa, {w, x, B(bDGU)}, nr / 32, sk, 128);
+                    const uint32_t n4f = ldy / 4;
+                    threads(split3 ? "d_reduce3" : "d_reduce2", ActArgs{n4f, n4f, 0, 0}, {B(bDGU), y}, n4f, 1);
+                    prevCanPar = false;
+                } else {
+                    if (prevCanPar) par();
+                    const B out(y.buf, y.off + (size_t) (lo - rFrom) * 4);
+                    groups(k1, a, {w, x, out}, nr / 32, 1, 128);
+                    prevCanPar = true;
+                }
+                continue;
+            }
+        }
+
+        const bool canMm = useMm8 && mode == 0 && (isTile || (sg.fmt == F_H && Bn >= 3)) && (nr % m8t == 0) && ((lo - sg.row0) % m8t == 0);
+        if (canMm) {
+            const char * kn = mm_kname(sg.fmt, Bn);
+            const size_t nth = mm_nthreads(sg.fmt, Bn);
+            const bool needXS = sg.fmt == F_N4L || sg.fmt == F_Q4KT || sg.fmt == F_N5L;
+            bool ranXsum = false;
+            if (needXS && !didXS) {
+                fc(Bn);
+                threads("d_xsum", a, {x, B(bXS)}, W.K / 32, Bn);
+                didXS = true;
+                ranXsum = true;
+            }
+            if (split3 || split2) {
+                const uint32_t sk = split3 ? 3u : 2u;
+                MvArgs sa{W.K, ldx, ldy, (uint32_t) Bn | (sk << 16)};
+                if (needXS) groups(kn, sa, {w, x, B(bDGU), B(bXS)}, nr / m8t, sk, nth);
+                else groups(kn, sa, {w, x, B(bDGU)}, nr / m8t, sk, nth);
+                const uint32_t n4f = (uint32_t) ((size_t) Bn * ldy / 4);
+                threads(split3 ? "d_reduce3" : "d_reduce2", ActArgs{n4f, n4f, 0, 0}, {B(bDGU), y}, n4f, 1);
+                prevCanPar = false;
+            } else {
+                if (prevCanPar && !ranXsum) par();
+                const B out(y.buf, y.off + (size_t) (lo - rFrom) * 4);
+                if (needXS) groups(kn, a, {w, x, out, B(bXS)}, nr / m8t, 1, nth);
+                else groups(kn, a, {w, x, out}, nr / m8t, 1, nth);
+                prevCanPar = true;
+            }
+            continue;
+        }
+        // Fallback d_mv (capped to 16-token chunks so local float acc[16] never spills)
+        for (int b0 = 0; b0 < Bn; b0 += 16) {
+            if (prevCanPar) par();
+            const int nb = std::min(16, Bn - b0);
+            MvArgs ma{W.K, ldx, ldy, (uint32_t) nb};
+            const B xb(x.buf, x.off + (size_t) b0 * ldx * 2);
+            const B yb(y.buf, y.off + ((size_t) b0 * ldy + (lo - rFrom)) * 4);
+            fc(nb, mode, sg.fmt);
+            groups("d_mv", ma, {w, xb, yb}, nr / mvr, 1, 32);
+            prevCanPar = true;
+        }
     }
 }
 
@@ -1442,7 +1783,11 @@ void EngineImpl::dec_attention(const LayerW & L, int Bn, int pos0, B P, uint32_t
     if (nChunks * ck < totalKeys) ck = ((totalKeys + nChunks - 1) / nChunks + AC - 1) / AC * AC;
     DAttnArgs a{(uint32_t) pos0, (uint32_t) nChunks, (uint32_t) ck, ldp, ldo, 0, 0, 0};
     fc(Bn);
-    groups("d_attn_chunk", a, {B(bDQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bPart), P, outH}, nChunks, qGroups, 32 * ANSG);
+    if (kv8) {
+        groups("d_attn_chunk8", a, {B(bDQG), B(kvK[L.ai]), B(kvV[L.ai]), B(kvKs[L.ai]), B(kvVs[L.ai]), B(bPart), P, outH}, nChunks, qGroups, 32 * ANSG);
+    } else {
+        groups("d_attn_chunk", a, {B(bDQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bPart), P, outH}, nChunks, qGroups, 32 * ANSG);
+    }
     if (nChunks > 1) {
         fc(Bn);
         groups("d_attn_merge", a, {B(bPart), P, outH}, hp.NH, Bn, 32);
@@ -1490,7 +1835,7 @@ void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, int nTrue) {
         }
         dec_ffn(L, Bn, B(bDCur), true, B(bDA));
         if (profOn) prof(L.attn ? "attn layer" : "gdn layer");
-        else if (il == 1 || il == 21 || il == 43) flush(false);
+        else if (commitEvery > 0 && ((il + 1) % commitEvery == 0) && il + 1 < hp.nLayers) flush(false);
     }
     resnorm_dec(Bn, B(bDCur), true, B(bDA), B(bOutNorm), B(bDXh), LDX, B(bDH), /*emitXS=*/!head.rot);
     rot(head, B(bDXh), LDX, Bn);
@@ -1512,6 +1857,7 @@ int32_t EngineImpl::mtp_run(const float * h, const int32_t * toks, int n, int po
     memcpy(bMHin.contents, h, (size_t) n * D * 4);
     fill_rope(bDRope, pos0, n, toks);
     resnorm_dec(n, B(bMEmb), false, B(nil), B(M.small, M.oEN * 4), B(bDXh), LDX, B(nil), false);
+    par();
     resnorm_dec(n, B(bMHin), false, B(nil), B(M.small, M.oHN * 4), B(bDXh, D * 2), LDX, B(nil), false);
     mv(n, 0, M.EH, B(bDXh), LDX, B(bMCur), D);
     resnorm_dec(n, B(bMCur), false, B(nil), B(M.small, M.oN1 * 4), B(bDXh), LDX, B(nil), /*emitXS=*/true);
@@ -1526,8 +1872,13 @@ int32_t EngineImpl::mtp_run(const float * h, const int32_t * toks, int n, int po
     mv(1, 0, M.IN, xh, LDX, P, AIN);
     {
         APrepArgs a{1, (uint32_t) (pos0 + r), AIN, 0, 1.0f / sqrtf((float) hp.DH), hp.eps, 0, 0};
-        groups("k_attn_prep", a, {P, B(M.small, M.oQN * 4), B(M.small, M.oKN * 4), B(bDRope, (size_t) r * 64 * 4), B(bDQG),
-                                  B(kvK[M.ai]), B(kvV[M.ai])}, hp.NH + 2 * hp.NKV, 1, 32);
+        if (kv8) {
+            groups("k_attn_prep8", a, {P, B(M.small, M.oQN * 4), B(M.small, M.oKN * 4), B(bDRope, (size_t) r * 64 * 4), B(bDQG),
+                                       B(kvK[M.ai]), B(kvV[M.ai]), B(kvKs[M.ai]), B(kvVs[M.ai]), B(bQGS)}, hp.NH + 2 * hp.NKV, 1, 32);
+        } else {
+            groups("k_attn_prep", a, {P, B(M.small, M.oQN * 4), B(M.small, M.oKN * 4), B(bDRope, (size_t) r * 64 * 4), B(bDQG),
+                                      B(kvK[M.ai]), B(kvV[M.ai])}, hp.NH + 2 * hp.NKV, 1, 32);
+        }
         const int totalKeys = pos0 + r + 1;
         const int targetChunks = std::max(1, (64 + hp.NKV - 1) / hp.NKV);
         int ck = ((totalKeys + targetChunks - 1) / targetChunks + AC - 1) / AC * AC;
@@ -1536,7 +1887,11 @@ int32_t EngineImpl::mtp_run(const float * h, const int32_t * toks, int n, int po
         if (nChunks * ck < totalKeys) ck = ((totalKeys + nChunks - 1) / nChunks + AC - 1) / AC * AC;
         DAttnArgs da{(uint32_t) (pos0 + r), (uint32_t) nChunks, (uint32_t) ck, AIN, LDX, 0, 0, 0};
         fc(1);
-        groups("d_attn_chunk", da, {B(bDQG), B(kvK[M.ai]), B(kvV[M.ai]), B(bPart), P, xh}, nChunks, hp.NKV, 32 * ANSG);
+        if (kv8) {
+            groups("d_attn_chunk8", da, {B(bDQG), B(kvK[M.ai]), B(kvV[M.ai]), B(kvKs[M.ai]), B(kvVs[M.ai]), B(bPart), P, xh}, nChunks, hp.NKV, 32 * ANSG);
+        } else {
+            groups("d_attn_chunk", da, {B(bDQG), B(kvK[M.ai]), B(kvV[M.ai]), B(bPart), P, xh}, nChunks, hp.NKV, 32 * ANSG);
+        }
         if (nChunks > 1) {
             fc(1);
             groups("d_attn_merge", da, {B(bPart), P, xh}, hp.NH, 1, 32);
@@ -1621,6 +1976,19 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     size_t common = 0;
     while (common < seq.size() && common < tokens.size() && seq[common] == tokens[common]) ++common;
     flush(true);
+    // Multi-session stash: check if a stashed session shares a strictly longer prefix than active seq
+    if (!stash.empty()) {
+        size_t bestIdx = SIZE_MAX, bestCommon = common;
+        for (size_t i = 0; i < stash.size(); ++i) {
+            size_t c = 0;
+            while (c < stash[i].seq.size() && c < tokens.size() && stash[i].seq[c] == tokens[c]) ++c;
+            if (c > bestCommon) { bestCommon = c; bestIdx = i; }
+        }
+        if (bestIdx != SIZE_MAX) {
+            restore_stashed(bestIdx);
+            common = bestCommon;
+        }
+    }
     ensure_kv((int) tokens.size() + 1024);
     tm = EngineTimings{};
     if (common == tokens.size() && restore_checkpoint((int) common, true)) {
@@ -1632,7 +2000,9 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     if (keep < seq.size()) {
         const double tr = now_s();
         const size_t had = seq.size();
-        if (keep == 0 || !restore_checkpoint((int) keep)) reset();
+        // more than half would be lost: set a copy aside, then keep what the snapshots allow of the common part
+        if (common * 2 < seq.size()) stash_current(/*keepActive=*/true);
+        if (keep == 0 || !restore_checkpoint((int) keep)) reset_active();
         if (opt.verbose) fprintf(stderr, "engine: rollback %zu -> %zu tokens (common prefix %zu) in %.1f ms\n",
                                  had, seq.size(), common, (now_s() - tr) * 1e3);
     } else {
@@ -1645,7 +2015,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     bool afterBatch = false;
     while (done < total) {
         const int left = total - done;
-        const bool viaDecode = fastPrefill ? (left <= BMAX) : (left <= 3 * BMAX);
+        const bool viaDecode = (fastPrefill || ontheflyPrefill) ? (left <= BMAX) : (left <= 3 * BMAX);
         const int n = viaDecode ? std::min(BMAX, left) : std::min(NB_, left);
         const bool last = done + n == total;
         const double tb = now_s();
@@ -1666,8 +2036,9 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         done += n;
         prof_report(viaDecode ? "decode (prompt tail)" : "prefill batch", n);
         const double tc = now_s();
+        const int ckptStep = ((int) seq.size() < 16384) ? 2048 : 8192;
         if (last) save_checkpoint(true);
-        else if (!viaDecode && (ckpts.empty() || (int) seq.size() - ckpts.back().pos >= 8192)) save_checkpoint(false);
+        else if (!viaDecode && (ckpts.empty() || (int) seq.size() - ckpts.back().pos >= ckptStep)) save_checkpoint(false);
         if (opt.verbose) fprintf(stderr, "engine: %s %d tokens in %.1f ms, checkpoint %.1f ms\n", viaDecode ? "decoded" : "batch of", n,
                                  (tc - tb) * 1e3, (now_s() - tc) * 1e3);
         tm.prompt_tokens = done;
@@ -1746,7 +2117,7 @@ void EngineImpl::append(int32_t token) {
                 passProb[n] = draftProb;
                 if (n < BMAX) ++statDr[n];
                 toks[n++] = d;
-                joint *= draftProb;
+                joint *= draftProb * (n > 2 ? 0.92f : 1.0f);
                 if (n > nDraft || n >= room) break;
                 const float marg = ((passCost[n + 1] - passCost[n]) + mtpCost) / std::max(10.0f, passCost[1]);
                 if (joint < std::max(draftMin, marg)) break;
@@ -1795,15 +2166,29 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     if (getenv("QW_AC")) AC = atoi(getenv("QW_AC"));
     if (getenv("QW_ASG")) ANSG = atoi(getenv("QW_ASG"));
     if (getenv("QW_DRAFT_MIN")) draftMin = (float) atof(getenv("QW_DRAFT_MIN"));
-    if (getenv("QW_GCOL")) gcol = atoi(getenv("QW_GCOL"));
+    if (getenv("QW_GCOL")) {
+        gcol = atoi(getenv("QW_GCOL"));
+        if (gcol <= 0 || gcol > 128 || (128 % gcol) != 0 || (gcol % 4) != 0)
+            throw std::runtime_error("engine: QW_GCOL must be a multiple of 4 dividing 128");
+    }
     if (getenv("QW_MVR")) mvr = atoi(getenv("QW_MVR"));
     if (getenv("QW_FAKEPOS")) fakePos = atoi(getenv("QW_FAKEPOS"));
     if (getenv("QW_TILED")) tiled = atoi(getenv("QW_TILED")) != 0;
     if (getenv("QW_MM8")) mm8Force = atoi(getenv("QW_MM8"));
     if (getenv("QW_DRAFT_Q8")) draft4 = atoi(getenv("QW_DRAFT_Q8")) == 0;
     if (getenv("QW_LOOKUP")) lookupOn = atoi(getenv("QW_LOOKUP")) != 0;
+    if (getenv("QW_SERIAL")) useSerial = atoi(getenv("QW_SERIAL")) != 0;
+    if (getenv("QW_SK_ATTN")) skAttn = atoi(getenv("QW_SK_ATTN")) != 0;
+    if (getenv("QW_GDN_CHUNK")) gdnChunk = atoi(getenv("QW_GDN_CHUNK")) != 0;
+    if (getenv("QW_COMMIT")) commitEvery = atoi(getenv("QW_COMMIT"));
+    if (getenv("QW_SESSIONS")) opt.kv_sessions = atoi(getenv("QW_SESSIONS"));
+    kv8 = opt.kv8 || (getenv("QW_KV8") && atoi(getenv("QW_KV8")) != 0);
+    gen8 = opt.gen8 || (getenv("QW_GEN8") && atoi(getenv("QW_GEN8")) != 0);
+    const bool precise = opt.precise || (getenv("QW_PRECISE") && atoi(getenv("QW_PRECISE")) != 0);
     const uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
-    fastPrefill = !opt.low_mem && !getenv("QW_LOW_MEM") && physMem >= (80ull << 30);
+    const bool lowMem = opt.low_mem || getenv("QW_LOW_MEM") || physMem < (80ull << 30);
+    fastPrefill = !lowMem && !precise;
+    ontheflyPrefill = lowMem && !precise;
 
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) throw std::runtime_error("engine: no Metal device");
@@ -1821,6 +2206,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     force8 = getenv("QW_FORCE_Q8") != nullptr;
     if (!opt.mtp_model.empty()) mtpFile = std::make_unique<GGUF>(opt.mtp_model);
     load_hparams(gguf);
+    if (!rotNames.empty() && ontheflyPrefill) ontheflyPrefill = false; // Hadamard-folded models use FP16 in --low-mem
     build_library();
     load_weights(gguf);
     alloc_state();
@@ -1830,45 +2216,67 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
         const double t0 = now_s();
         const bool p = profOn;
         profOn = false;
-        const size_t mmBytes = fmtBytes[F_Q8T] + fmtBytes[F_N4L] + fmtBytes[F_N4TL] + fmtBytes[F_N5L] + fmtBytes[F_Q8ST] + fmtBytes[F_H];
+        const size_t mmBytes = fmtBytes[F_Q8T] + fmtBytes[F_N4L] + fmtBytes[F_Q4KT] + fmtBytes[F_N4TL] + fmtBytes[F_Q5KT] + fmtBytes[F_Q6KT] + fmtBytes[F_N5L] + fmtBytes[F_Q8ST] + fmtBytes[F_H];
         const bool tryMm8 = mmBytes > 0 && mm8Force != 0;
 
         struct PipeSpec { const char * name; int b, mode, fmt; };
         std::vector<PipeSpec> specs = {
-            {"d_resnorm", -1, 0, 0}, {"d_swiglu_xs", -1, 0, 0}, {"d_reduce3", -1, 0, 0},
+            {"d_resnorm", -1, 0, 0}, {"d_swiglu_xs", -1, 0, 0}, {"d_reduce2", -1, 0, 0}, {"d_reduce3", -1, 0, 0},
             {"k_gdn_gates", -1, 0, 0}, {"k_gdn_prep", -1, 0, 0}, {"k_hist_store", -1, 0, 0},
-            {"k_gdn", -1, 0, 0}, {"k_gdn_post", -1, 0, 0}, {"k_attn_prep", -1, 0, 0},
-            {"k_attn_mpp", -1, 0, 0}, {"k_gemm_hh_f", -1, 0, 0}, {"k_argmax_part", -1, 0, 0},
+            {"k_gdn", -1, 0, 0}, {"k_gdn_wy", -1, 0, 0}, {"k_gdn_scan", -1, 0, 0}, {"k_gdn_post", -1, 0, 0},
+            {kv8 ? "k_attn_prep8" : "k_attn_prep", -1, 0, 0},
+            {kv8 ? "k_attn_mpp8" : "k_attn_mpp", -1, 0, 0},
+            {"k_gemm_hh_f", -1, 0, 0}, {"k_argmax_part", -1, 0, 0},
         };
         if (!rotNames.empty()) specs.push_back({"k_hadamard", -1, 0, 0});
-        if (fastPrefill) {
+        if (fastPrefill || ontheflyPrefill) {
             specs.push_back({"k_gemm_i8", -1, 0, 0});
             specs.push_back({"k_gemm_i8_64", -1, 0, 0});
+            specs.push_back({"k_gemm_i8_32", -1, 0, 0});
             specs.push_back({"k_gemm_i8_h", -1, 0, 0});
             specs.push_back({"k_gemm_i8_h64", -1, 0, 0});
+            specs.push_back({"k_gemm_i8_h32", -1, 0, 0});
             specs.push_back({"k_resnorm_q8", -1, 0, 0});
             specs.push_back({"k_quant_h_q8", -1, 0, 0});
+            specs.push_back({"k_gdn_post_q8", -1, 0, 0});
             specs.push_back({"k_act_q8", -1, 0, 0});
+            for (int f = 0; f < F_COUNT; ++f)
+                if (fmtBytes[f]) specs.push_back({"k_xhad", 0, 0, f});
         } else {
             specs.push_back({"k_add_norm", -1, 0, 0});
             specs.push_back({"k_act", -1, 0, 0});
             specs.push_back({"k_gemm_hh_f_s", -1, 0, 0});
         }
+        if (fmtBytes[F_Q8T])  specs.push_back({"d_mv1_q8t", -1, 0, 0});
+        if (fmtBytes[F_N4L])  specs.push_back({"d_mv1_n4l", -1, 0, 0});
+        if (fmtBytes[F_Q4KT]) specs.push_back({"d_mv1_q4kt", -1, 0, 0});
+        if (fmtBytes[F_N4TL]) specs.push_back({"d_mv1_n4tl", -1, 0, 0});
+        if (fmtBytes[F_Q5KT]) specs.push_back({"d_mv1_q5kt", -1, 0, 0});
+        if (fmtBytes[F_Q6KT]) specs.push_back({"d_mv1_q6kt", -1, 0, 0});
         if (tryMm8) {
-            if (fmtBytes[F_Q8T])  { specs.push_back({"d_mm8_8", -1, 0, 0});    specs.push_back({"d_mm8_16", -1, 0, 0}); }
-            if (fmtBytes[F_N4L])  { specs.push_back({"d_mm4_8", -1, 0, 0});    specs.push_back({"d_mm4_16", -1, 0, 0}); }
-            if (fmtBytes[F_N4TL]) { specs.push_back({"d_mm_n4t_8", -1, 0, 0}); specs.push_back({"d_mm_n4t_16", -1, 0, 0}); }
-            if (fmtBytes[F_N5L])  { specs.push_back({"d_mm_n5_8", -1, 0, 0});  specs.push_back({"d_mm_n5_16", -1, 0, 0}); }
-            if (fmtBytes[F_Q8ST]) { specs.push_back({"d_mm8s_8", -1, 0, 0});   specs.push_back({"d_mm8s_16", -1, 0, 0}); }
-            if (fmtBytes[F_H])    { specs.push_back({"d_mmh_8", -1, 0, 0});    specs.push_back({"d_mmh_16", -1, 0, 0}); }
+            auto add4 = [&](const char * a, const char * b, const char * c, const char * d) {
+                specs.push_back({a, -1, 0, 0}); specs.push_back({b, -1, 0, 0});
+                specs.push_back({c, -1, 0, 0}); specs.push_back({d, -1, 0, 0});
+            };
+            if (fmtBytes[F_Q8T])  add4("d_mm8_8", "d_mm8_16", "d_mm8_24", "d_mm8_32");
+            if (fmtBytes[F_N4L])  add4("d_mm4_8", "d_mm4_16", "d_mm4_24", "d_mm4_32");
+            if (fmtBytes[F_Q4KT]) add4("d_mm4k_8", "d_mm4k_16", "d_mm4k_24", "d_mm4k_32");
+            if (fmtBytes[F_N4TL]) add4("d_mm_n4t_8", "d_mm_n4t_16", "d_mm_n4t_24", "d_mm_n4t_32");
+            if (fmtBytes[F_Q5KT]) add4("d_mm_q5k_8", "d_mm_q5k_16", "d_mm_q5k_24", "d_mm_q5k_32");
+            if (fmtBytes[F_Q6KT]) add4("d_mm_q6k_8", "d_mm_q6k_16", "d_mm_q6k_24", "d_mm_q6k_32");
+            if (fmtBytes[F_N5L])  add4("d_mm_n5_8", "d_mm_n5_16", "d_mm_n5_24", "d_mm_n5_32");
+            if (fmtBytes[F_Q8ST]) add4("d_mm8s_8", "d_mm8s_16", "d_mm8s_24", "d_mm8s_32");
+            if (fmtBytes[F_H])    add4("d_mmh_8", "d_mmh_16", "d_mmh_24", "d_mmh_32");
         }
         for (int n = 1; n <= BMAX; ++n) {
-            specs.push_back({"d_attn_chunk", n, 0, 0});
+            specs.push_back({kv8 ? "d_attn_chunk8" : "d_attn_chunk", n, 0, 0});
             specs.push_back({"d_attn_merge", n, 0, 0});
-            if (tryMm8 && (fmtBytes[F_N4L] || fmtBytes[F_N5L])) specs.push_back({"d_xsum", n, 0, 0});
-            for (int f = 0; f < F_COUNT; ++f)
-                if (fmtBytes[f] && (!tryMm8 || !fmt_is_tiled(f) || n <= 2))
-                    specs.push_back({"d_mv", n, 0, f});
+            if (tryMm8 && (fmtBytes[F_N4L] || fmtBytes[F_Q4KT] || fmtBytes[F_N5L])) specs.push_back({"d_xsum", n, 0, 0});
+            if (n <= 16) {
+                for (int f = 0; f < F_COUNT; ++f)
+                    if (fmtBytes[f] && (!tryMm8 || !fmt_is_tiled(f) || n <= 2))
+                        specs.push_back({"d_mv", n, 0, f});
+            }
         }
         std::vector<id<MTLComputePipelineState>> built(specs.size());
         std::vector<std::string> errs(specs.size());
@@ -1919,7 +2327,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             }
             return (float) (best * 1e3);
         };
-        const int at[] = {1, 2, 4, 8, 9, BMAX};      // 9: where the tiled kernels step from their 8-row to their 16-row form
+        const int at[] = {1, 2, 4, 8, 9, 16, 17, 24, 25, BMAX};
         float cMv[BMAX + 1] = {}, cMm[BMAX + 1] = {};
         for (size_t k = 0; k < sizeof at / sizeof *at; ++k) {
             const int n = at[k];
@@ -1949,14 +2357,14 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             mtpCost = (float) (bestM * 1e3);
             if (opt.draft > 0 && !getenv("QW_DRAFT_MIN")) {
                 const float extra = std::max(0.0f, (passCost[4] - passCost[1]) / 3.0f);
-                draftMin = std::max(0.06f, std::min(0.85f, (extra + mtpCost) / std::max(10.0f, passCost[1])));
+                draftMin = std::max(0.10f, std::min(0.85f, (extra + mtpCost) / std::max(10.0f, passCost[1])));
             }
         }
         if (opt.verbose) {
-            fprintf(stderr, "engine: pass 1/2/4/8/%d (ms): %.1f%s / %.1f%s / %.1f%s / %.1f%s / %.1f%s; mtp %.1f ms -> draft threshold %.2f\n",
+            fprintf(stderr, "engine: pass 1/2/4/8/16/%d (ms): %.1f%s / %.1f%s / %.1f%s / %.1f%s / %.1f%s / %.1f%s; mtp %.1f ms -> draft threshold %.2f\n",
                     BMAX, passCost[1], passMm8[1] ? "*" : "", passCost[2], passMm8[2] ? "*" : "",
                     passCost[4], passMm8[4] ? "*" : "", passCost[8], passMm8[8] ? "*" : "",
-                    passCost[BMAX], passMm8[BMAX] ? "*" : "", mtpCost, draftMin);
+                    passCost[16], passMm8[16] ? "*" : "", passCost[BMAX], passMm8[BMAX] ? "*" : "", mtpCost, draftMin);
             fprintf(stderr, "engine: warm-up %.2fs\n", now_s() - t0);
         }
         reset();

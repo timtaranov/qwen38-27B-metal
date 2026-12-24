@@ -6,59 +6,70 @@ with 128 GB.
 
 ## Measurements
 
-The tables in the README were measured on 2026-12-20: a chat prompt built from source code
-(2.3K, 40K and 100K tokens) with one of two requests, then 160 greedy tokens; llama.cpp build
-`f863e4313`, v0.2.0 of this server and this version run one after the other on each file with
-40-second pauses. A third request asks for the first 40 lines of the file back (300 tokens,
-thinking off).
+The tables in the README were measured on 2026-12-23 through the chat API (`reasoning_effort: low`,
+greedy): llama.cpp source code of the given length with one of two requests (write a function in the
+same style; list the first ten functions), 256 tokens each, one server after the other. At 2.3K tokens
+the two requests were run twice, at 40K and 100K once. A prompt range covers every prompt of that length
+that was evaluated whole. llama.cpp is build `f863e4313`, `llama-server`, all layers on the GPU: with
+`--spec-type draft-mtp` measured on the same day up to 40K tokens; without drafting (the brackets, the
+upper prompt speeds and all of 100K) measured on 2026-12-20 on prompts of the same kind and length with 160
+tokens. Drafting costs llama.cpp up to 18% of its prompt speed. To spare the machine this version ran 100K
+tokens only with the two `UD` files.
 
-v0.2.0 on the same requests, for comparison (prompt processing; generation in the two requests):
+**Against v0.3.0**, generation over eight requests (1.1K, 2.3K, 5K and 9K tokens of context, 256 tokens each,
+harmonic mean), then the README's requests, whose generation figures are one run each for v0.3.0:
 
-| File | 2.3K context | 40K context | 100K context |
+| File | Eight requests | 2.3K context | 40K context | 40K prompt |
+|---|---|---|---|---|
+| `UD-Q8_K_XL`, v0.3.0 | 47.7 tok/s | 48–50 tok/s | 51–52 tok/s | 1,150 tok/s |
+| `UD-Q8_K_XL` | 51.8 tok/s | 48–51 tok/s | 50–51 tok/s | 1,210–1,250 tok/s |
+| `UD-Q4_K_M`, v0.3.0 | 55.4 tok/s | 49–56 tok/s | 47–49 tok/s | 1,160 tok/s |
+| `UD-Q4_K_M` | 63.4 tok/s | 57–60 tok/s | 56–63 tok/s | 1,360–1,390 tok/s |
+
+So generation is about 9% faster with Q8_K_XL and 14% with Q4_K_M, though on single requests the gain can
+disappear in the variation of what gets accepted. Uncensored-Q8_0 gained 7% in one test of 400 tokens, the
+ternary file nothing.
+
+**Modes**, `UD-Q8_K_XL`, one run each:
+
+| | Prompt, 2.3K / 40K tokens | Generation, 2.3K | Generation, 40K |
 |---|---|---|---|
-| `UD-Q8_K_XL` | 1,003 tok/s; 40 / 40 | 583 tok/s; 30 / 41 | 422 tok/s; 28 / 35 |
-| `Uncensored-Q8_0` | 1,006 tok/s; 37 / 41 | 577 tok/s; 41 / 41 | 431 tok/s; 30 / 38 |
-| `UD-Q4_K_M` | 1,005 tok/s; 52 / 49 | 576 tok/s; 43 / 45 | 426 tok/s; 33 / 39 |
-| `Ternary-Bonsai-Q2_0-mtp` | 1,002 tok/s; 65 / 72 | 601 tok/s; 61 / 58 | 430 tok/s; 42 / 41 |
+| default | 1,740–1,960 / 1,210–1,250 tok/s | 48–51 tok/s | 50–51 tok/s |
+| `--low-mem` | 1,640–1,650 / 1,290 tok/s | 48–52 tok/s | 54–55 tok/s |
+| `--precise` | 1,020–1,030 / 730 tok/s | 49–52 tok/s | 55–56 tok/s |
+| `--kv8` | 1,950–1,960 / 1,420 tok/s | 48–51 tok/s | 54–59 tok/s |
 
-Against v0.2.0, and how far to trust single figures:
-
-- **Prompt processing is 1.8x faster at 2.3K tokens, 2.0x at 40K and 1.3x at 100K.** Against
-  llama.cpp it is 2.5–2.7x, 2.1–2.2x and 1.5x. The gain shrinks with length because attention
-  over the cache, which stays in floating point, takes a growing share. At full precision
-  (`--low-mem`) prompts run as in v0.2.0: about 1,000 tok/s at 2.3K tokens and 600–660 at 40K.
-- **Generation on these requests is within the run-to-run spread of v0.2.0.** Single figures
-  move by 10–30% with the text and with how warm the machine is: a repeat of the 40K-token
-  requests an hour later gave 56 / 73 tok/s for v0.2.0 and 57 / 70 for this version on the
-  ternary file, and 44 / 47 against 44 / 51 on Q4_K_M; at 100K tokens the ternary file gave
-  42 / 40 against 48 / 41. Turning the context lookup off (`QW_LOOKUP=0`) changed none of these
-  by more than that.
-- **The gain in generation is in copying.** Asked to print the first 40 lines of the 2.3K-token
-  file back (300 tokens), the four files ran at 199, 213, 97 and 113 tok/s; v0.2.0 did 56, 59,
-  67 and 101, llama.cpp 17, 19, 30 and 47. The 8-bit files gain most because a pass of 16 tokens
-  costs them hardly more than a pass of one.
-- **Short prompts and follow-up turns** (Q8_K_XL): adding 29 and 144 tokens to a cached
-  3.3K-token conversation takes 0.11 and 0.18 s before the first token (v0.2.0: 0.35 and 0.45 s;
-  `--low-mem`: 0.15 and 0.39 s). Fresh prompts of 57, 225 and 630 tokens take 0.10, 0.16 and
-  0.36 s (v0.2.0: 0.34, 0.56 and 1.28 s; `--low-mem`: 0.35, 0.46 and 0.95 s).
-- **The 100K prompt figures in the README are the last step of a sequence** that had already
-  heated the machine (550–576 tok/s). Run on its own, the same prompt went at 730–740 tok/s.
-- **A second request that changes the end of a prompt shorter than about 8K tokens re-processes
-  the whole prompt** (2.3K tokens: 1.3 s), because no snapshot lies before the change. llama.cpp
-  re-processes about 500 tokens there.
-- **macOS 27 is required in every mode,** `--low-mem` included: all kernels are compiled as
+- **How far to trust single figures:** they move by 10–20% with the text and with how warm the machine is.
+  Prompt speed does not depend on the file, yet the 40K prompts ranged from 1,210 to 1,390 tok/s over the
+  runs of the default mode.
+- **`--kv8`** halves the attention cache. Against the default-mode runs of all files, 40K-token prompts were
+  2–18% faster (1,420 against 1,210–1,390 tok/s) and the 100K-token prompt 4–19% (956 against 800–920, one run);
+  at 2.3K tokens there is no difference, and generation is not measurably faster.
+- **`--gen8`** (Q8_K_XL) brings a pass from 53–59 to 52–57 ms.
+- **Copying.** Asked to print the first 40 lines of the 2.3K-token file back (300 tokens), Q8_K_XL,
+  Uncensored-Q8_0, Q4_K_M and the ternary file ran at 340, 370, 230 and 120 tok/s (v0.3.0 on a similar
+  request: 199, 213, 97 and 113), at 40K tokens 260, 300, 210 and 100.
+- **Short prompts and follow-up turns** (Q8_K_XL): adding 27 and 131 tokens to a cached 2.1K-token
+  conversation takes 0.09 and 0.17 s before the first token. Fresh prompts of 53, 213 and 549 tokens take 0.18,
+  0.19 and 0.33 s. With `--low-mem` a batch takes at least 0.4 s, since the 8-bit weights of every layer are made
+  for each one; up to 32 new tokens need no batch.
+- **A second request that changes the end of a prompt shorter than about 4K tokens re-processes
+  the whole prompt** (2.3K tokens: 1.2 s), because no snapshot lies before the change; at 40K tokens it
+  re-processed 5K (4.4 s). llama.cpp re-processes about 500 tokens there. An ordinary next turn is not
+  affected.
+- **macOS 27 is required in every mode,** `--precise` included: all kernels are compiled as
   Metal 4.1. v0.2.0 is the last version that runs on macOS 26.
 
 What sets these numbers:
 
 - **A generation pass reads every weight once**, so its time follows the size of the weights:
-  about 58 ms for the 8-bit files, 37 ms for Q4_K_M, 18 ms for the ternary file.
-- **What an extra token in a pass costs depends on the file.** The 8-bit files go through the
-  matrix multiply primitive (see below): a pass of 16 tokens takes 65 ms against 58 ms for one.
-  The Q4_K_M and ternary files use the older kernel for most of their weights, where an extra
-  token costs 3–9 ms: 37 / 47 / 72 / 145 ms for 1 / 4 / 8 / 16 tokens with Q4_K_M, 18 / 32 / 62 /
-  145 ms with the ternary file. That is why drafting more than doubles the speed of the 8-bit
-  files and adds less to the others. At startup the engine measures passes of 1, 2, 4, 8, 9 and 16
+  49–53 ms for the 8-bit files, 37 ms for Q4_K_M, 18 ms for the ternary file.
+- **What an extra token in a pass costs depends on the file.** All but the ternary file go
+  through the matrix multiply primitive (see below). For 1 / 2 / 4 / 8 / 16 / 32 tokens a pass takes
+  53 / 54 / 57 / 58 / 59 / 70 ms with Q8_K_XL, 49 / 50 / 50 / 51 / 52 / 63–66 with Uncensored-Q8_0 and
+  37 / 50 / 50 / 50 / 52–60 / 62–85 with Q4_K_M. The ternary file uses the older kernel, where an extra token costs
+  4–9 ms: 18 / 22 / 31 / 59 / 147 / 280 ms. That is why drafting more than doubles the speed of the other
+  files and adds less to this one. At startup the engine measures passes of 1, 2, 4, 8, 9, 16, 17, 24, 25 and 32
   tokens and one run of the draft block (`--verbose` prints them) and from that sets how
   confident a draft must be to be worth adding.
 - **Attention over the cache is the same work for every file** and grows with the context, so
@@ -66,7 +77,7 @@ What sets these numbers:
 - **The GPU slows under sustained load**, from about 59 to 48 TFLOPS within seconds, which is
   part of why long prompts are slower per token, in both programs.
 - Through the API with the model's default sampling (temperature 1) the Q8_K_XL file generated
-  at 30–47 tok/s, and the ternary file at 49 tok/s on one short request.
+  at 30–47 tok/s, and the ternary file at 49 tok/s on one short request (v0.3.0).
 
 ## Model files and memory
 
@@ -75,22 +86,25 @@ and generate faster. Process footprint after a 2.3K-token request:
 
 | File | Size on disk | Default, 80 GB Macs and up | `--low-mem`, and smaller Macs |
 |---|---|---|---|
-| `Qwen3.8-27B-UD-Q8_K_XL.gguf` | 31.5 GB | 54 GB | 32 GB |
+| `Qwen3.8-27B-UD-Q8_K_XL.gguf` | 31.5 GB | 56 GB | 34 GB |
 | `Qwen3.8-27B-Uncensored-Q8_0.gguf` | 29 GB | 52 GB | 30 GB |
-| `Qwen3.8-27B-UD-Q4_K_M.gguf` | 16.6 GB | 44 GB | 22 GB |
+| `Qwen3.8-27B-UD-Q4_K_M.gguf` | 16.6 GB | 42 GB | 19 GB |
 | `Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf` | 7.9 GB | 33 GB | 11 GB |
 
 - The difference between the two columns is the 8-bit copy of the weights used for prompts
   ("8-bit prompt processing" below); it has the same size whatever the model file.
 - Memory grows with the conversation: 70 KB per token of context (4.5 GB at 40K tokens, 9 GB
-  measured at 100K) and up to 1.3 GB of prompt-cache snapshots.
+  measured at 100K) and 0.16 GB for each of up to 12 prompt-cache
+  snapshots. `--kv8` halves the first.
+- Conversations set aside for other requests take the same again, up to an eighth of the machine's memory
+  and at most 16 GB, or 4 GB with `--low-mem`. `--kv-sessions 1` turns them off.
 - Hadamard-folded files (`prism.hadamard` metadata, as in the Ternary-Bonsai files) are
   supported.
 - Generation is fastest with a file that contains the model's draft block. A file without one,
   such as `Ternary-Bonsai-2.5-27B-Q2_0.gguf`, generates without drafting unless `--mtp-model`
   names a file that has one.
-- Start-up takes about 25 seconds (loading the weights, making their 8-bit copies, building GPU
-  kernels and timing them), 6–8 with `--low-mem`.
+- Start-up takes about 9 seconds with Q8_K_XL when macOS still has the file in memory (loading the weights,
+  making their 8-bit copies, building GPU kernels and timing them), longer the first time.
 
 ## Output and the prompt cache
 
@@ -100,10 +114,13 @@ and generate faster. Process footprint after a 2.3K-token request:
   differed by a mean KL of 1.6e-6 (Q8_K_XL).
 - **Prompts are processed in 8 bits by default**, which is not exact; see "8-bit prompt
   processing" below.
-- **Prompt cache.** The engine holds one conversation and reuses the longest matching prefix.
+- **Prompt cache.** The engine reuses the longest matching prefix of the current conversation or of
+  one it has set aside. When a request shares less than half of the current conversation, that one (if it has at
+  least 256 tokens) is copied aside, with its snapshots, up to `--kv-sessions` in all and within the memory
+  limit, least recently used dropped first. Returning to a 13.8K-token conversation took 0.02–0.06 s.
   The recurrent layers of this model cannot be rewound, so reuse works from snapshots: one per
   prompt end, one 8 tokens before it (the chat template rewrites the last tokens of a prompt on
-  the next turn), and one about every 8K tokens of a long prompt. An edit deep inside a long
+  the next turn), and one about every 4K tokens of the first 16K of a long prompt, every 8K after that. An edit deep inside a long
   conversation therefore re-processes from the nearest earlier snapshot. When a prompt ends in
   a batch followed by a few tokens that go through generation passes, a snapshot is taken between
   the two as well, so that the next turn does not start from the previous 8K boundary.
@@ -144,32 +161,41 @@ image is part of the cached conversation, so follow-up turns do not pay for it a
 
 ## 8-bit prompt processing
 
-On Macs with 80 GB or more, prompts are processed with a second copy of the weights rounded to
-8 bits, and with activations rounded to 8 bits too ("How it works" has the mechanics). It is on
+Prompts are processed with a second copy of the weights rounded to 8 bits (kept in memory on Macs with
+80 GB or more, made layer by layer with `--low-mem` and on smaller ones, with identical results), and with
+activations rounded to 8 bits too ("How it works" has the mechanics). It is on
 by default; this is what it costs.
 
 - **What is affected:** the attention cache and the recurrent state that a prompt leaves behind
   are slightly different from the exact ones, and everything generated afterwards starts from
   them. Generation itself always uses the weights of the model file as they are, and the last
-  tokens of a prompt (up to 16) are processed exactly.
-- **How much, against llama.cpp** (Q8_K_XL): after a 2.3K-token prompt the logits differ by
-  8.8% RMS (KL divergence 0.02); at full precision the same comparison gives 0.2% (KL 0.0002).
-  After a 40K-token prompt: 2.2% against 0.2%.
-- **How much, against full precision:** over 128 teacher-forced steps after the 2.3K-token
-  prompt, the mean KL divergence from v0.2.0 was 0.0017 (largest 0.07) and the most likely token
-  changed in one step. At full precision this version differs from v0.2.0 by 0.000003, in no
-  step.
-- **What it does to the text:** after the 2.3K-token prompt the first 48 greedy tokens were
-  llama.cpp's. After the 40K-token prompt the text parted from llama.cpp's after 9 tokens, where
-  full precision gave the same 64 tokens. So expect a different continuation on long prompts;
+  tokens of a prompt (up to 32) are processed exactly.
+- **How much, against llama.cpp**: after a 2.3K-token prompt the logits differ by 3.8% RMS with Q8_K_XL, 4.7%
+  with Uncensored-Q8_0, 10.9% with Q4_K_M and 1.8% with the ternary file (KL divergence below 0.007); at full
+  precision by 0.1–0.8%. After 13.8K and 40K tokens (Q8_K_XL): 3.2% and 3.9% against 0.35% and 0.3%.
+- **How much, over longer text:** mean KL divergence from v0.3.0 at full precision over 128
+  teacher-forced steps (Q8_K_XL), and in brackets the steps in which the most likely token changed:
+
+  | | after 2.3K tokens | after 13.8K tokens |
+  |---|---|---|
+  | default, `--low-mem` | 0.0016 (2) | 0.0015 (2) |
+  | `--kv8` | 0.0040 (3) | 0.0012 (2) |
+  | `--precise` | 0.00001 (0) | 0.00001 (0) |
+  | `--precise --kv8` | 0.0005 (0) | 0.0006 (1) |
+  | `--precise --gen8` | 0.0015 (0) | not run |
+  | v0.3.0 default | 0.0016 (1) | 0.0021 (3) |
+
+  With Q4_K_M after 2.3K tokens the default gives 0.0045 (1), v0.3.0 gave 0.0021 (1), `--precise` 0.00002 (0).
+- **What it does to the text:** the greedy text parts from llama.cpp's early on most prompts: after 3–9
+  tokens in the runs with the 8-bit and Q4_K_M files, not within 48 tokens with the ternary file. At full
+  precision the first 48 tokens were llama.cpp's in every run. So expect a different continuation;
   whether it is a worse one was not measured.
 - **It is less repeatable:** the same conversation gives slightly different logits depending on
   how much of it was already cached. An extended prompt and an edited one differed from a fresh
-  evaluation by 1.6% and 1.9% RMS (the most likely token was the same); at full precision they
-  are identical and 0.04% apart.
-- **To turn it off** start the server with `--low-mem` (or set `QW_LOW_MEM=1`): prompts run at
-  full precision at the speed of v0.2.0 and the server takes 24 GB less memory. Macs with less
-  than 80 GB always run this way.
+  evaluation by 2.0% and 2.6% RMS (Q4_K_M with `--kv8`; the most likely token was the same); at full
+  precision by 0.1%.
+- **To turn it off** start the server with `--precise`: prompts run at about half the speed and the server
+  takes 24 GB less memory. Up to v0.3.0 that was what `--low-mem` did.
 
 ## Limitations in detail
 
@@ -177,14 +203,12 @@ by default; this is what it costs.
 - Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
   Large settings of `--image-max-tokens` are slow to encode (5 s for 4,000 tokens).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
-- The engine holds one conversation. The recurrent layers of this model cannot be rewound, so an
-  edit inside a conversation re-processes from the nearest earlier snapshot (one about every 8K
-  tokens, and one near the end of each prompt).
+- The recurrent layers of this model cannot be rewound, so an edit inside a conversation re-processes from
+  the nearest earlier snapshot (one every 4–8K tokens, and one near the end of each prompt).
 - Output follows llama.cpp closely but not bit for bit: logits differ by 0.05–1% RMS at full
-  precision (`--low-mem`) and by 2–9% with the default
+  precision (`--precise`) and by 2–11% with the default
   [8-bit prompt processing](#8-bit-prompt-processing).
-- Not done: an 8-bit attention cache for long contexts, and cheap multi-token passes for the
-  K-quant and ternary formats.
+- Not done: cheap multi-token passes for the ternary format.
 
 ## How it works
 
@@ -194,45 +218,46 @@ block is the model's own next-token-prediction ("MTP") draft head.
 
 - **Prompt processing** is compute-bound and runs on the Metal Performance Primitives matrix
   multiply, in one of two ways.
-  - *8 bits (default on Macs with 80 GB or more).* At load every matrix of the 64 blocks gets a
+  - *8 bits (default).* At load, or with `--low-mem` right before each use, every matrix of the 64 blocks gets a
     second copy: each row is rotated by two passes of a 128-wide Hadamard transform with random
     signs, which spreads large weights over their neighbours, and rounded to 8-bit integers with
     its own scale. For a batch, the inputs of each multiply are rotated and rounded the same
     way, with a scale per token, and the product is the int8 × int8 → int32 multiply that Metal 4.1
     added. Norms, the activation function, attention and the delta-net recurrence stay in
-    floating point. The copies take 24 GB and about 19 s to make at start-up.
-  - *Full precision (`--low-mem`, and always below 80 GB).* FP16 weights, expanded from the
+    floating point; with `--kv8` attention multiplies 8-bit queries, keys and values. The copies take 24 GB
+    and are made on the GPU (`k_xhad`), except for Hadamard-folded files.
+  - *Full precision (`--precise`, and `--low-mem` with Hadamard-folded files).* FP16 weights, expanded from the
     packed weights one layer at a time into a scratch buffer, as in v0.2.0.
 
   In both, the FFN down-projection is split into four slices along its 17,408-wide inner
-  dimension, and the delta-net recurrence, which is sequential in the tokens, runs with eight
-  state columns per SIMD group, all held in registers. The last tokens of a prompt (up to 16
-  with the 8-bit path, up to 48 otherwise) go through generation passes instead of a batch.
-- **Generation** is memory-bandwidth-bound: every token reads all the weights, about 58 ms for
-  the 30 GB of the 8-bit files. A pass evaluates the new token plus up to 15 drafted ones.
+  dimension. The delta-net recurrence is sequential in the tokens; it is evaluated in chunks of 32 tokens, whose
+  updates are combined into matrix products (`k_gdn_wy`, `k_gdn_scan`; `QW_GDN_CHUNK=0` turns that off), and token by
+  token for what is left over. Attention serves the six query heads of ten tokens at a time. The last tokens of a
+  prompt (up to 32 with the 8-bit path, up to 96 otherwise) go through generation passes instead of a batch.
+- **Generation** is memory-bandwidth-bound: every token reads all the weights, 49–53 ms for
+  the 30 GB of the 8-bit files. A pass evaluates the new token plus up to 31 drafted ones.
+  Kernels that do not depend on each other overlap, with barriers between those that do (`QW_SERIAL=1`
+  turns that off).
   `append()` only uses a drafted row when the caller's token equals the draft, so sampling is
   untouched. Delta-net states are committed only for accepted tokens: the next pass first
   replays them from the saved per-token inputs.
 - **Two kernels for a pass.** The mat-vec kernel applies each weight to the input vectors of all
-  tokens of the pass while reading it once; an extra token costs 3–9 ms. Matrices stored as
-  plain 8-bit or plain 4-bit rows are laid out in tiles of 32 weights by 64 rows, and a second
-  kernel hands those tiles to the matrix multiply primitive together with the 16-bit inputs of
-  8 or 16 tokens. The primitive reads 8-bit and packed 4-bit integer tensors as they are stored,
-  so nothing is decoded, and an extra token is almost free. The start-up measurement picks the cheaper kernel for
-  each pass size. The 5-bit, codebook and sub-scaled 8-bit rows of the
-  K-quant files are not tiled by default; `QW_TILE_ALL=1` tiles them too, which makes every pass
-  of the Q4_K_M file cost 52–68 ms. That is slower for passes of up to four tokens and faster
-  above, and paid off only on very predictable text (70 against 67 tok/s in one test), so it is
-  off.
+  tokens of the pass while reading it once; an extra token costs 3–9 ms. All formats but
+  the ternary one are laid out in tiles of 64 rows, and a second kernel hands those tiles to the matrix
+  multiply primitive together with the 16-bit inputs of 8, 16, 24 or 32 tokens. The primitive reads 8-bit
+  and packed 4-bit integers as they are stored; Q5_K, Q6_K and codebook tiles are first unpacked to
+  16-bit floats in threadgroup memory. Q4_K, Q5_K and Q6_K rows keep the two-level scales of the file (4.6, 5.6
+  and 6.6 bits per weight). An extra token is almost free. The start-up measurement picks the cheaper kernel
+  for each pass size, and single tokens have a kernel of their own for each tiled format (`d_mv1_*`).
 - **Drafts come from two places.** The model's draft block proposes the next tokens one after
   the other, up to `--draft N` of them (3 at most when a pass of 8 tokens costs over 10% more
-  than one of 4, as with the Q4_K_M and ternary files). The engine also keeps a hash of every
+  than one of 4, as with the ternary file). The engine also keeps a hash of every
   4 consecutive tokens of the context: when the text being generated repeats an earlier stretch,
   the tokens that followed there are added to the pass, after the draft block's own or, once a
-  long copy is under way, instead of them, up to 15 tokens. `QW_LOOKUP=0` turns the copying off.
+  long copy is under way, instead of them, up to 31 tokens. `QW_LOOKUP=0` turns the copying off.
 - **Weight formats.** Every matrix is kept in one of a few row formats that the generation kernel
   reads in place (FP16, two 8-bit layouts, 5-bit, 4-bit linear, 4-bit codebook, 2-bit;
-  `src/weights.h`) and that prompt processing expands to FP16 per layer. A pass over the Q4_K_M file reads 18 GB instead of
+  `src/weights.h`) and that prompt processing expands to FP16 per layer. A pass over the Q4_K_M file reads about 17 GB instead of
   30 GB, the ternary file 7 GB.
 - **In the mat-vec kernel**, passes with more than one token multiply in 16-bit floats, eight
   products per sum, and accumulate in 32-bit: that took the cost of an extra token down from
@@ -287,33 +312,38 @@ block is the model's own next-token-prediction ("MTP") draft head.
 | `ref/` | `ref_logits.cpp` runs llama.cpp on a token file for reference logits and timings, `ref_mtmd.cpp` on a prompt with images; test prompts |
 | `bench/` | The GPU micro-benchmarks that drove the kernel design |
 
+`QW_SERIAL=1` runs the kernels one after the other, `QW_SK_ATTN=0` does not split the attention output matrices.
 `QW_PROF=1` prints a per-stage time breakdown (it forces GPU syncs, so totals are inflated);
 `--verbose` logs batches and, at exit, how many drafts were accepted. `QW_VPROF=1` gives the
 breakdown for the image encoder.
 
 ## Validation
 
-- **Engine at full precision** (v0.2.0, and `--low-mem` now): for the Q8_K_XL file, logits
+- **Engine at full precision** (measured with v0.2.0): for the Q8_K_XL file, logits
   compared against llama.cpp at 52, 2.3K, 13.8K and 40K tokens: greedy continuations are
   identical (48–128 tokens each) and logits differ by about 0.2–0.3% RMS. All four files were
   also compared at 2.3K, 40K and 100K tokens on a chat prompt (128–160 greedy tokens): logits
   differ by 0.05–0.5% RMS, about 1% for Q4_K_M, and the continuations are identical except for
   Q4_K_M at 40K, which diverged after 59 tokens. That divergence was not investigated further.
-- **This version** (Q8_K_XL unless noted), against llama.cpp and against v0.2.0:
+- **This version** against llama.cpp: RMS difference of the logits (KL divergence) after the prompt, and how many
+  of 48 greedy tokens were the same:
 
-  | | `--low-mem` | default (8-bit prompts) |
+  | File, prompt | `--precise` | default (8-bit prompts) |
   |---|---|---|
-  | 2.3K tokens, logits vs llama.cpp | 0.22% RMS, KL 0.0002 | 8.8% RMS, KL 0.02 |
-  | 2.3K tokens, greedy tokens as llama.cpp | 48 of 48 | 48 of 48 |
-  | 40K tokens, logits vs llama.cpp | 0.2% RMS | 2.2% RMS, KL 0.00003 |
-  | 40K tokens, greedy tokens as llama.cpp | 64 of 64 | 9 of 64 |
-  | 128 teacher-forced steps vs v0.2.0, mean KL (largest) | 0.000003 (0.0002) | 0.0017 (0.07) |
-  | ... steps where the most likely token changed | 0 | 1 |
-  | Ternary file, 64 steps vs v0.2.0, mean KL | 0.00002 | 0.0002 |
+  | Q8_K_XL, 2.3K tokens | 0.22% (0.00008), 48 | 3.8% (0.007), 4 |
+  | Q8_K_XL, 13.8K tokens | 0.35% (0.00009), 48 | 3.2% (0.011), 3 |
+  | Q8_K_XL, 40K tokens | 0.30% (0.000002), 48 | 3.9% (0.0006), 9 |
+  | Uncensored-Q8_0, 2.3K tokens | 0.33% (0.00004), 48 | 4.7% (0.004), 8 |
+  | Q4_K_M, 2.3K tokens | 0.80% (0.00009), 48 | 10.9% (0.006), 8 |
+  | Ternary file, 2.3K tokens | 0.12% (0.0000008), 48 | 1.8% (0.0002), 48 |
 
-  The first column confirms that the full-precision path still computes what v0.2.0 did.
+  `--low-mem` gives the default's figures exactly (full precision's for the ternary file).
+- **Overlapping kernels:** without drafts, logits over 64 steps after 13.8K tokens are bit-identical with
+  `QW_SERIAL=1`.
+- **Several conversations:** going back and forth between four conversations gives the logits and the greedy
+  text of a fresh run exactly, also with 8-bit prompts and `--kv8`.
 - **Drafting:** with and without it the logits differ by a mean KL of 1.6e-6 over 128
-  teacher-forced steps; in v0.2.0 they were bit-identical (single- and multi-token passes may
+  teacher-forced steps (v0.3.0); in v0.2.0 they were bit-identical (single- and multi-token passes may
   now run in different kernels).
 - **Image encoder:** against llama.cpp (`libmtmd`) on the same pixels, output embeddings differ by
   0.1% RMS for a 12-token image and 2–3% for 160–300 tokens. llama.cpp's own GPU and CPU
@@ -324,10 +354,9 @@ breakdown for the image encoder.
   (48 and 32 tokens). Logits differ by 0.9% and 1.7% RMS when both run on llama.cpp's
   embeddings, which isolates the position handling, and by 2.8% and 4.4% with this encoder. A
   deliberately wrong image grid gives 16%.
-- **Prompt cache:** at full precision, bit-identical logits against fresh evaluation for a
-  repeated prompt, an extended prompt and a deep edit, and 0.04% RMS for an edited tail
-  (`build/qw-test … --cachetest --low-mem`). With 8-bit prompts the extended and the edited
-  prompt differ from a fresh evaluation by 1.6% and 1.9% RMS, with the same most likely token:
+- **Prompt cache** (`build/qw-test … --cachetest`, Q4_K_M): at full precision, bit-identical logits against
+  fresh evaluation for a repeated prompt and a deep edit, and 0.1% RMS for an extended prompt and an edited
+  tail. With 8-bit prompts and `--kv8` the last two differ by 2.0% and 2.6%, with the same most likely token:
   cached and new parts of a prompt may have gone through different arithmetic.
 - **Tokenizer:** identical ids to `llama-tokenize` on 6.5M tokens. **Chat template:** identical
   to a jinja2 rendering on 8,295 cases. **Server:** 29 end-to-end tests against a mock engine;
@@ -342,9 +371,9 @@ clang++ -std=c++17 -O2 ref/tools/ref_logits.cpp -I$L/include -I$L/ggml/include $
   -framework MetalKit -o ref/tools/ref_logits
 ./ref/tools/ref_logits models/Qwen3.8-27B-UD-Q8_K_XL.gguf ref/data/p_med.tok ref/data/p_med.ref 48
 ./build/qw-test models/Qwen3.8-27B-UD-Q8_K_XL.gguf ref/data/p_med.tok --ref ref/data/p_med.ref --greedy 48
-./build/qw-test models/Qwen3.8-27B-UD-Q8_K_XL.gguf ref/data/p_med.tok --ref ref/data/p_med.ref --greedy 48 --low-mem
+./build/qw-test models/Qwen3.8-27B-UD-Q8_K_XL.gguf ref/data/p_med.tok --ref ref/data/p_med.ref --greedy 48 --precise
 ```
 
-Options go after the token file. `--low-mem` selects full-precision prompt processing as in the
+Options go after the token file. `--precise` selects full-precision prompt processing as in the
 server; `--tf-dump FILE` / `--tf-ref FILE` write and compare teacher-forced logits between two
 builds.

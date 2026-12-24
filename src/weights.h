@@ -27,7 +27,8 @@ namespace qw {
 enum Fmt : int {
     F_H = 0, F_Q8 = 1, F_N4 = 2, F_N4T = 3, F_N5 = 4, F_T2 = 5, F_Q8S = 6,
     F_Q8T = 7, F_N4L = 8, F_N4TL = 9, F_N5L = 10, F_Q8ST = 11,
-    F_COUNT = 12
+    F_Q4KT = 12, F_Q5KT = 13, F_Q6KT = 14,
+    F_COUNT = 15
 };
 
 inline size_t fmt_row_bytes(int fmt, size_t K) {
@@ -38,6 +39,9 @@ inline size_t fmt_row_bytes(int fmt, size_t K) {
         case F_T2: return K / 4 + K / 32;
         case F_Q8S: case F_Q8ST: return K + K / 8;
         case F_N4TL: return K / 2 + K / 16;
+        case F_Q4KT: return (K / 256) * 148;
+        case F_Q5KT: return (K / 256) * 180;
+        case F_Q6KT: return (K / 256) * 210;
         default: return K / 2 + K / 8;
     }
 }
@@ -45,7 +49,8 @@ inline size_t fmt_row_bytes(int fmt, size_t K) {
 inline const char * fmt_name(int fmt) {
     static const char * n[] = {
         "fp16", "8-bit", "4-bit", "4-bit (codebook)", "5-bit", "2-bit", "8-bit (16-weight scales)",
-        "8-bit (tiled)", "4-bit (tiled)", "4-bit codebook (tiled)", "5-bit (tiled)", "8-bit 16w (tiled)"
+        "8-bit (tiled)", "4-bit (tiled)", "4-bit codebook (tiled)", "5-bit (tiled)", "8-bit 16w (tiled)",
+        "4-bit Q4_K (tiled)", "5-bit Q5_K (tiled)", "6-bit Q6_K (tiled)"
     };
     return n[fmt];
 }
@@ -489,12 +494,18 @@ inline void pack_tiled_row(int fmt, const uint8_t * rowbuf, size_t r, size_t K, 
             }
         }
     } else if (fmt == F_N4TL) {
-        // 4-bit codebook (IQ4_NL/IQ4_XS): per 32-weight unit, T half scales + T * 16 nibble bytes (kept in original lo/hi order)
+        // 4-bit codebook (IQ4_NL/IQ4_XS): per 32-weight unit, T half scales + T * 16 consecutive-pair nibble bytes
         uint8_t * base = dst + tg * (T * (K / 2 + K / 16));
         for (size_t u = 0; u < nb; ++u) {
             uint8_t * t = base + u * (T * 18);
             memcpy(t + rl * 2, rowbuf + u * 4, 2);   // scale a only (b is 0)
-            memcpy(t + T * 2 + rl * 16, rowbuf + nb * 4 + u * 16, 16);
+            uint8_t * o = t + T * 2 + rl * 16;
+            const uint8_t * q = rowbuf + nb * 4 + u * 16;
+            for (int l = 0; l < 16; ++l) {
+                const uint8_t lo = q[l] & 0xF, hi = q[l] >> 4;
+                if (l & 1) { o[l / 2] |= (uint8_t) (lo << 4); o[8 + l / 2] |= (uint8_t) (hi << 4); }
+                else { o[l / 2] = lo; o[8 + l / 2] = hi; }
+            }
         }
     } else if (fmt == F_N5L) {
         // 5-bit (Q5_K): per 32-weight unit, T half2 (a,b) + T uint32 high bits + T * 16 nibble bytes
@@ -513,6 +524,109 @@ inline void pack_tiled_row(int fmt, const uint8_t * rowbuf, size_t r, size_t K, 
             uint8_t * t = base + u * (T * 18);
             memcpy(t + rl * 2, rowbuf + u * 2, 2);
             memcpy(t + T * 2 + rl * 16, rowbuf + nb16 * 2 + u * 16, 16);
+        }
+    }
+}
+
+// Direct raw-GGUF super-block packers for compact tiled K-quants (F_Q4KT, F_Q5KT, F_Q6KT).
+inline void pack_q4kt_row(const uint8_t * src, size_t srcRow, size_t dstRow, size_t K, size_t T, uint8_t * dst) {
+    const size_t nsb = K / 256, unitB = T * 18, sbB = T * 4 + 8 * unitB;
+    uint8_t * tile = dst + (dstRow / T) * (nsb * sbB);
+    const size_t ri = dstRow % T;
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const uint8_t * blk = src + ((srcRow * K) / 256 + sb) * 144;
+        uint8_t * sbDst = tile + sb * sbB;
+        put_half(sbDst + ri * 4, half_at(blk));
+        put_half(sbDst + ri * 4 + 2, -half_at(blk + 2));
+        const uint8_t * sc = blk + 4, * ql = blk + 16;
+        for (int j = 0; j < 4; ++j) {
+            for (int h = 0; h < 2; ++h) {
+                const int iu = j * 2 + h;
+                uint8_t s6, m6;
+                k4_scale_min(iu, sc, &s6, &m6);
+                uint8_t * uDst = sbDst + T * 4 + (size_t) iu * unitB;
+                uDst[ri * 2] = s6;
+                uDst[ri * 2 + 1] = m6;
+                uint8_t * o = uDst + T * 2 + ri * 16;
+                const uint8_t * q = ql + j * 32;
+                const int shift = h * 4;
+                for (int l = 0; l < 16; ++l) {
+                    const uint8_t n0 = (q[2 * l] >> shift) & 0xF;
+                    const uint8_t n1 = (q[2 * l + 1] >> shift) & 0xF;
+                    o[l] = (uint8_t) (n0 | (n1 << 4));
+                }
+            }
+        }
+    }
+}
+
+inline void pack_q5kt_row(const uint8_t * src, size_t srcRow, size_t dstRow, size_t K, size_t T, uint8_t * dst) {
+    const size_t nsb = K / 256, unitB = T * 22, sbB = T * 4 + 8 * unitB;
+    uint8_t * tile = dst + (dstRow / T) * (nsb * sbB);
+    const size_t ri = dstRow % T;
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const uint8_t * blk = src + ((srcRow * K) / 256 + sb) * 176;
+        uint8_t * sbDst = tile + sb * sbB;
+        put_half(sbDst + ri * 4, half_at(blk));
+        put_half(sbDst + ri * 4 + 2, -half_at(blk + 2));
+        const uint8_t * sc = blk + 4, * qh = blk + 16, * ql = blk + 48;
+        for (int j = 0; j < 4; ++j) {
+            for (int h = 0; h < 2; ++h) {
+                const int iu = j * 2 + h;
+                uint8_t s6, m6;
+                k4_scale_min(iu, sc, &s6, &m6);
+                uint8_t * uDst = sbDst + T * 4 + (size_t) iu * unitB;
+                uDst[ri * 2] = s6;
+                uDst[ri * 2 + 1] = m6;
+                uint32_t bits = 0;
+                for (int l = 0; l < 32; ++l) bits |= (uint32_t) ((qh[l] >> iu) & 1) << l;
+                memcpy(uDst + T * 2 + ri * 4, &bits, 4);
+                uint8_t * o = uDst + T * 6 + ri * 16;
+                const uint8_t * q = ql + j * 32;
+                const int shift = h * 4;
+                for (int l = 0; l < 16; ++l) {
+                    const uint8_t n0 = (q[2 * l] >> shift) & 0xF;
+                    const uint8_t n1 = (q[2 * l + 1] >> shift) & 0xF;
+                    o[l] = (uint8_t) (n0 | (n1 << 4));
+                }
+            }
+        }
+    }
+}
+
+inline void pack_q6kt_row(const uint8_t * src, size_t srcRow, size_t dstRow, size_t K, size_t T, uint8_t * dst) {
+    const size_t nsb = K / 256, unitB = T * 26, sbB = T * 2 + 8 * unitB;
+    uint8_t * tile = dst + (dstRow / T) * (nsb * sbB);
+    const size_t ri = dstRow % T;
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const uint8_t * blk = src + ((srcRow * K) / 256 + sb) * 210;
+        uint8_t * sbDst = tile + sb * sbB;
+        memcpy(sbDst + ri * 2, blk + 208, 2);   // half d
+        const uint8_t * ql = blk, * qh = blk + 128;
+        const int8_t * sc = (const int8_t *) (blk + 192);
+        for (int n = 0; n < 2; ++n, ql += 64, qh += 32, sc += 8) {
+            uint8_t q6[4][32];
+            for (int l = 0; l < 32; ++l) {
+                q6[0][l] = (uint8_t) ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4));
+                q6[1][l] = (uint8_t) ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4));
+                q6[2][l] = (uint8_t) ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4));
+                q6[3][l] = (uint8_t) ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4));
+            }
+            for (int q = 0; q < 4; ++q) {
+                const int iu = n * 4 + q;
+                uint8_t * uDst = sbDst + T * 2 + (size_t) iu * unitB;
+                ((int8_t *) uDst)[ri * 2]     = sc[q * 2];
+                ((int8_t *) uDst)[ri * 2 + 1] = sc[q * 2 + 1];
+                uint8_t * oql = uDst + T * 2 + ri * 16;
+                uint8_t * oqh = uDst + T * 18 + ri * 8;
+                for (int l = 0; l < 16; ++l) oql[l] = (uint8_t) ((q6[q][2 * l] & 0xF) | ((q6[q][2 * l + 1] & 0xF) << 4));
+                for (int l = 0; l < 8; ++l) {
+                    oqh[l] = (uint8_t) (((q6[q][4 * l] >> 4) & 3)
+                                      | (((q6[q][4 * l + 1] >> 4) & 3) << 2)
+                                      | (((q6[q][4 * l + 2] >> 4) & 3) << 4)
+                                      | (((q6[q][4 * l + 3] >> 4) & 3) << 6));
+                }
+            }
         }
     }
 }

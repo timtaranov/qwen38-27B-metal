@@ -47,13 +47,21 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
-           "  --draft N        tokens the model's own draft head may draft per generation pass, 0-15\n"
-           "                   (default 6; a copy of earlier context can extend a pass to 15 tokens for any\n"
+           "  --draft N        tokens the model's own draft head may draft per generation pass, 0-31\n"
+           "                   (default 6; a copy of earlier context can extend a pass to 31 tokens for any\n"
            "                   N > 0; 0 turns drafting off.  Drafts are verified: they change the speed, not\n"
            "                   the output)\n"
-           "  --low-mem        process prompts at full precision instead of with 8-bit copies of the weights:\n"
-           "                   24 GB less memory, output closer to llama.cpp's, prompts about half as fast\n"
-           "                   (the 8-bit copies are only made on Macs with 80 GB or more)\n"
+           "  --low-mem        make the 8-bit weights for prompts layer by layer instead of keeping 24 GB of them:\n"
+           "                   same output, slower prompts (files with Hadamard-folded weights use --precise)\n"
+           "                   (also used automatically on Macs with less than 80 GB)\n"
+           "  --precise        process prompts at full precision (FP16) instead of in 8 bits: closer to llama.cpp,\n"
+           "                   about half as fast, 24 GB less memory\n"
+           "  --kv8            8-bit attention cache: half the memory per token of context, less accurate; long\n"
+           "                   prompts run somewhat faster, short prompts and generation do not\n"
+           "  --gen8           generate with 8-bit copies of the attention weights that UD-Q8_K_XL stores in 16 bits:\n"
+           "                   passes 3-5%% faster, less accurate\n"
+           "  --kv-sessions N  conversations kept in memory, the current one included, so that returning to one is\n"
+           "                   fast (default 4; 1 = only the current one; an eighth of the memory at most)\n"
            "  --mtp-model FILE GGUF holding a draft (MTP) block, for model files that have none\n"
            "  --mmproj PATH    image encoder of the model (e.g. Qwen3.8-27B-mmproj-BF16.gguf): accept images in\n"
            "                   chat requests.  Without it: $QWEN_MMPROJ, else image input is refused\n"
@@ -147,9 +155,17 @@ int main(int argc, char ** argv) {
             }
         } else if (arg == "--draft") {
             int_value(eopt.draft, 0);
-            if (eopt.draft > 15) eopt.draft = 15;
+            if (eopt.draft > 31) eopt.draft = 31;
         } else if (arg == "--low-mem") {
             eopt.low_mem = true;
+        } else if (arg == "--precise") {
+            eopt.precise = true;
+        } else if (arg == "--kv8") {
+            eopt.kv8 = true;
+        } else if (arg == "--gen8") {
+            eopt.gen8 = true;
+        } else if (arg == "--kv-sessions") {
+            int_value(eopt.kv_sessions, 1);
         } else if (arg == "--alias") {
             sopt.alias = value();
         } else if (arg == "--api-key") {

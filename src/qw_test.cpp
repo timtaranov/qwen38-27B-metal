@@ -36,7 +36,7 @@ static void compare(const float * a, const float * b, int n, const char * what) 
 
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s model.gguf tokens.txt [--ref f] [--greedy n] [--batch n] [--repeat n] [--split k]\n", argv[0]); return 1; }
-    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, lowmem = false, cachetest = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 6, nsample = 0; unsigned seed = 1; std::string mtpPath, mtmdRef, mmproj; std::vector<std::string> images; std::vector<int> imgNx;
+    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, lowmem = false, precise = false, kv8 = false, gen8 = false, cachetest = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 6, nsample = 0; unsigned seed = 1; std::string mtpPath, mtmdRef, mmproj; std::vector<std::string> images; std::vector<int> imgNx;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ref") ref = argv[++i];
@@ -46,6 +46,9 @@ int main(int argc, char ** argv) {
         else if (a == "--split") split = atoi(argv[++i]);
         else if (a == "-v") verbose = true;
         else if (a == "--low-mem") lowmem = true;
+        else if (a == "--precise") precise = true;
+        else if (a == "--kv8") kv8 = true;
+        else if (a == "--gen8") gen8 = true;
         else if (a == "--cachetest") cachetest = true;
         else if (a == "--after-gen") aftergen = atoi(argv[++i]);
         else if (a == "--sleep-ms") sleepms = atoi(argv[++i]);
@@ -64,7 +67,7 @@ int main(int argc, char ** argv) {
     std::vector<int32_t> toks; { std::ifstream f(argv[2]); long long t; while (f >> t) toks.push_back((int32_t) t); }
     try {
         qw::GGUF gguf(argv[1]);
-        qw::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.low_mem = lowmem; opt.draft = draft; opt.mtp_model = mtpPath;
+        qw::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.low_mem = lowmem; opt.precise = precise; opt.kv8 = kv8; opt.gen8 = gen8; opt.draft = draft; opt.mtp_model = mtpPath;
         double t0 = now_s();
         auto eng = qw::Engine::create(gguf, opt);
         printf("load: %.2fs, %zu prompt tokens\n", now_s() - t0, toks.size());
@@ -216,6 +219,12 @@ int main(int argc, char ** argv) {
             // deep edit
             std::vector<int32_t> t4(toks.begin(), toks.begin() + toks.size() / 3); for (int i = 0; i < 50; ++i) t4.push_back(toks[300 + i]);
             auto E = run(t4, "deep edit");
+            // multi-session stash: switch to an unrelated short side request, then back to toks (must restore from stash)
+            run(toks, "main before side");
+            std::vector<int32_t> side(120); for (int i = 0; i < 120; ++i) side[i] = 500 + (i * 17) % 10000;
+            run(side, "unrelated side request");
+            auto B3 = run(toks, "main after side (stashed)");
+            compare(B3.data(), A.data(), nv, "  stashed vs fresh");
             eng->reset(); auto C0 = run(t2, "fresh t2"); compare(C.data(), C0.data(), nv, "  extended vs fresh");
             eng->reset(); auto D0 = run(t3, "fresh t3"); compare(Dd.data(), D0.data(), nv, "  edited vs fresh");
             eng->reset(); auto E0 = run(t4, "fresh t4"); compare(E.data(), E0.data(), nv, "  deep vs fresh");
